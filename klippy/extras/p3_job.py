@@ -19,9 +19,12 @@
 #
 # Commands (all answer at once, the work runs in the background):
 #   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
-#   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [NAME=<id>]
+#   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [LOAD_OUT=<mm>] [NAME=<id>]
 #   JOB_LOADED [NOZZLE=<c>] | [PATH=<encoder to nozzle mm>]   tip loaded, the print starts at E=0
 #   JOB_SYNC E=<consumed mm>                                  printer plan position (also the heartbeat)
+#   JOB_FEED LENGTH=<mm>                                      while loading: push the tip further out
+#   JOB_SHIFT E=<mm>                                          the printer extruded this much outside the plan
+#                                                             (macros): joints not cut yet move by it
 #   JOB_PAUSE / JOB_RESUME                                    hold / allow feeding and splicing
 #   JOB_END                                                   print over: stop producing
 #   JOB_UNLOAD [FORCE=0]                                      retract the string, park the input
@@ -82,7 +85,7 @@ class P3Job:
         self.printer.register_event_handler('p3_touch:event', self._touch)
         self.timer = self.reactor.register_timer(self._monitor)
         gcode = self.printer.lookup_object('gcode')
-        for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_PAUSE', 'JOB_RESUME',
+        for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_FEED', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
@@ -126,6 +129,9 @@ class P3Job:
         self.splices = 0
         self.tip_at_encoder = None
         self.fill_start = None
+        self.push_extra = 0.
+        self.load_out_job = self.load_out
+        self.shift = 0.
     # stop request from the screen while the job moves something
     def _touch(self, ev):
         if self.state not in ACTIVE + ('unloading',) or ev.get('type') != 'press':
@@ -456,7 +462,9 @@ class P3Job:
             cond, seen = self._max_cond()
             return 'fill', self.max_fill - (self.sp.head - self.fill_start), cond, seen
         if self.state == 'preparing':
-            return 'push', self.load_out - self._enc(), None
+            return 'push', self.load_out_job - self._enc(), None
+        if self.state == 'loading' and self.push_extra > 0.:
+            return 'push', self.push_extra, None
         return None
     def _loop(self):
         inp, sp = self.inp, self.sp
@@ -495,8 +503,12 @@ class P3Job:
                         self._max_event(head0, at, ph[3], moved)
                     elif R is None or moved < R - 0.5:
                         self._fail("buffer_max not reached within %.0f mm" % (self.max_fill,))
+                elif self.state == 'loading':
+                    self._set('push', 'pushing the tip %.0f mm further' % (dist,))
+                    self._feed(dist, self.feed_speed)
+                    self.push_extra = max(0., self.push_extra - dist)
                 else:
-                    self._set('push', 'tip %.0f mm past the encoder' % (self.load_out,))
+                    self._set('push', 'tip %.0f mm past the encoder' % (self.load_out_job,))
                     if dist > 0.05:
                         self._feed(dist, self.feed_speed)
                     if R is None or R >= ph[1]:
@@ -593,6 +605,12 @@ class P3Job:
     def _feed_back(self, limit):
         inp, sp = self.inp, self.sp
         return sp._sync(-limit, self.unload_speed, cond=lambda: not self._pressed(inp.btn_home))
+    def _purge_to_clear(self):
+        left = self._joints_in_path()
+        if not left:
+            return 0.
+        cn = self._target_c(self.last_e) if self.loaded and self.last_e is not None else self.n0
+        return round((max(left) - cn) / max(0.5, self.scale) + 10., 1)
     def _joints_in_path(self):
         # joints the printer has not consumed yet (c beyond the nozzle)
         if not self.joint_c:
@@ -654,6 +672,7 @@ class P3Job:
                                     maxval=1. + self.max_scale_dev)
         self.scale0 = self.scale
         self.job_name = gcmd.get('NAME', '')
+        self.load_out_job = gcmd.get_float('LOAD_OUT', self.load_out, minval=0., maxval=3000.)
         err = self._check_plan()
         if err is not None:
             raise gcmd.error("JOB_START: " + err)
@@ -678,7 +697,7 @@ class P3Job:
                                      % (self.n0, self.lead))
         if self.joints_made:
             first = self.joint_c[0]
-            if first <= self.n0:
+            if first < self.n0 - 1.:
                 raise gcmd.error("JOB_LOADED: the first joint (%.0f) is already past the nozzle (%.0f)"
                                  % (first, self.n0))
         self.loaded = True
@@ -699,6 +718,32 @@ class P3Job:
         self.last_e = e
         if not self.enc_track or e - self.enc_track[-1][0] >= 10.:
             self.enc_track = (self.enc_track + [[round(e, 1), round(self._enc(), 1)]])[-200:]
+    cmd_JOB_FEED_help = "While the job waits for loading: push the tip further out: JOB_FEED LENGTH=<mm>"
+    def cmd_JOB_FEED(self, gcmd):
+        if self.state != 'loading' or self.loaded:
+            raise gcmd.error("JOB_FEED: only while the job waits for loading (job %s)" % (self.state,))
+        self.push_extra += gcmd.get_float('LENGTH', above=0., maxval=500.)
+    cmd_JOB_SHIFT_help = "The printer extruded E mm outside the plan (macros): the joints not cut yet move by it:" \
+                         " JOB_SHIFT E=<mm>"
+    def cmd_JOB_SHIFT(self, gcmd):
+        if self.state not in ACTIVE or not self.segments:
+            raise gcmd.error("JOB_SHIFT: job %s" % (self.state,))
+        d = gcmd.get_float('E')
+        # the segment at the nozzle, but never one whose end joint is already cut
+        k, J = 0, 0.
+        e = self.last_e or 0.
+        for k, sg in enumerate(self.segments):
+            J += sg[1]
+            if J > e:
+                break
+        k = max(k, self.joints_made)
+        if k >= len(self.segments):
+            return
+        if self.segments[k][1] + d <= 0.:
+            raise gcmd.error("JOB_SHIFT: segment %d would be %.1f mm" % (k + 1, self.segments[k][1] + d))
+        self.segments[k][1] += d
+        self.shift += d
+        gcmd.respond_info("JOB: segment %d %+.1f mm (shift %+.1f in all)" % (k + 1, d, self.shift))
     cmd_JOB_PAUSE_help = "Hold feeding and splicing (a running splice finishes)"
     def cmd_JOB_PAUSE(self, gcmd):
         if self.state not in ('loading', 'running'):
@@ -741,10 +786,9 @@ class P3Job:
                              " check the path, then FORCE=1 (or clear it by hand and JOB_RESET)"
                              % (self.state, self.error))
         if left and not force:
-            cn = self._target_c(self.last_e) if self.loaded and self.last_e is not None else 0.
             raise gcmd.error("JOB_UNLOAD: %d joint(s) still in the path (would be pulled into input %d):"
                              " purge %.0f mm through the printer first, or FORCE=1"
-                             % (len(left), self.cur + 1, max(left) - cn + 10.))
+                             % (len(left), self.cur + 1, self._purge_to_clear()))
         self.error = ''
         self.inp.lock = "the job is unloading"
         self._start_task(lambda: self._unload(force))
@@ -869,6 +913,8 @@ class P3Job:
             'joint_c': list(self.joint_c)[-50:], 'joints_in_path': len(self._joints_in_path()),
             'splices': self.splices, 'splice_times': list(self.splice_times),
             'tip_at_encoder': self.tip_at_encoder, 'capabilities': cap,
+            'encoder': round(self._enc(), 2) if self.inp.encoder is not None else None,
+            'purge_to_clear': self._purge_to_clear(), 'shift': round(self.shift, 2),
             'pairs': {k: list(v) for k, v in self.pairs.items()},
         }
 
