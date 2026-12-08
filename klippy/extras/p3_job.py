@@ -384,6 +384,7 @@ class P3Job:
                 self.error = 'internal error: %s' % (e,)
             finally:
                 self.task_running = False
+                self.splice_started = None
                 self.inp.stop_request = False
                 self.inp.busy = 0
                 self.inp.prompt = ''
@@ -500,7 +501,7 @@ class P3Job:
                         self._feed(dist, self.feed_speed)
                     if R is None or R >= ph[1]:
                         self.state = 'loading'
-                        self._set('loading', 'waiting for the printer to load the filament')
+                        self._set('loading', 'waiting for the printer to load')
                 continue
             # running: keep the buffer full, cut where the plan says
             level = self._level()
@@ -533,7 +534,7 @@ class P3Job:
                 continue
             self.inp.busy = 0
             self._set('wait', 'buffer full' if self.state != 'loading'
-                      else 'waiting for the printer to load the filament')
+                      else 'waiting for the printer to load')
             self._sleep(0.2)
     def _splice_next(self, nj):
         inp, sp = self.inp, self.sp
@@ -848,6 +849,7 @@ class P3Job:
             'loaded': self.loaded, 'segments': len(self.segments), 'plan_complete': self.plan_complete,
             'plan_total': round(self._plan_total(), 1), 'segment': seg_idx + 1 if self.segments else 0,
             'segment_inputs': [s[0] + 1 for s in self.segments][:200],
+            'seg_lengths': [round(s[1], 1) for s in self.segments][:200],
             'joints_made': self.joints_made, 'joints_planned': max(0, len(self.segments) - 1),
             'input': None if self.cur is None else self.cur + 1,
             'next_input': None if nj is None else nj[1] + 1,

@@ -46,7 +46,7 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | `tools/install.sh` | CM3 setup (UART, display, board pins, tools, screen, host module links) |
 | `tools/p3-klipper-fw` | build / flash the MCU firmware matching the host Klipper; link the host modules |
 | `tools/p3-mcu` | flash / reset the MCU from the CM3 (ROM bootloader, safe entry, image check), back up and restore the original firmware |
-| `tools/p3-screen` | screen program (framebuffer + touch): inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
+| `tools/p3-screen` | screen program (framebuffer + touch): print job page (progress, buffer, margin, calibration plot: encoder track and buffer_max references with their fit, STOP, unload / reset), inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
 
 ## Installation (on the CM3)
 
