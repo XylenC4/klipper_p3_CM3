@@ -1,0 +1,961 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: P3 port <p3@localhost>
+Date: Mon, 7 Dec 2026 21:10:10 +0100
+Subject: [PATCH 2/2] p3board: Board support for the P3 filament splicer
+ control board
+
+STM32F411 board with a CM3 host on USART2:
+- power enables at startup, LED, LCD panel init, USB boot line
+- ROM bootloader entry without a reset (keeps the host's supply
+  enable locked), for safe serial flashing from the host
+- splice heater guard: hard limits on PWM, on-time, off-time and
+  budget, enforced on the MCU (shutdown on a violation)
+- 4-wire resistive touch panel read on the MCU
+- quadrature encoder input (EXTI) for the filament encoder
+
+All board code is in src/p3board/ and src/quadrature.c; upstream files
+only get the Kconfig/Makefile hooks. Host modules live in a separate
+plugin repository.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .config.p3                    |   8 +
+ src/Kconfig                   |   8 +
+ src/Makefile                  |   4 +
+ src/p3board/Kconfig           |  47 ++++++
+ src/p3board/p3_board.c        | 301 ++++++++++++++++++++++++++++++++++
+ src/p3board/p3_heater_guard.c | 136 +++++++++++++++
+ src/p3board/p3_touch.c        | 218 ++++++++++++++++++++++++
+ src/quadrature.c              | 127 ++++++++++++++
+ 8 files changed, 849 insertions(+)
+ create mode 100644 .config.p3
+ create mode 100644 src/p3board/Kconfig
+ create mode 100644 src/p3board/p3_board.c
+ create mode 100644 src/p3board/p3_heater_guard.c
+ create mode 100644 src/p3board/p3_touch.c
+ create mode 100644 src/quadrature.c
+
+diff --git a/.config.p3 b/.config.p3
+new file mode 100644
+index 000000000..25a6112c2
+--- /dev/null
++++ b/.config.p3
+@@ -0,0 +1,8 @@
++CONFIG_LOW_LEVEL_OPTIONS=y
++CONFIG_MACH_STM32=y
++CONFIG_MACH_STM32F411=y
++CONFIG_STM32_FLASH_START_0000=y
++CONFIG_STM32_CLOCK_REF_INTERNAL=y
++CONFIG_STM32_SERIAL_USART2_ALT_PD6_PD5=y
++CONFIG_SERIAL_BAUD=250000
++CONFIG_P3_BOARD=y
+diff --git a/src/Kconfig b/src/Kconfig
+index 7041ee074..a6f501804 100644
+--- a/src/Kconfig
++++ b/src/Kconfig
+@@ -44,6 +44,7 @@ source "src/rp2040/Kconfig"
+ source "src/pru/Kconfig"
+ source "src/ar100/Kconfig"
+ source "src/linux/Kconfig"
++source "src/p3board/Kconfig"
+ source "src/simulator/Kconfig"
+ 
+ # Generic configuration options for serial ports
+@@ -128,6 +129,10 @@ config WANT_PULSE_COUNTER
+     bool
+     depends on HAVE_GPIO
+     default y
++config WANT_QUADRATURE
++    bool
++    depends on HAVE_GPIO
++    default y
+ config WANT_ST7920
+     bool
+     depends on HAVE_GPIO
+@@ -231,6 +236,9 @@ config WANT_NEOPIXEL
+ config WANT_PULSE_COUNTER
+     bool "Support measuring fan tachometer GPIO pins"
+     depends on HAVE_GPIO
++config WANT_QUADRATURE
++    bool "Support quadrature encoders (e.g. filament motion encoders)"
++    depends on HAVE_GPIO
+ comment "LCD chips"
+ config WANT_ST7920
+     bool "Support ST7920 LCD display"
+diff --git a/src/Makefile b/src/Makefile
+index 90466f6b7..6ad929aa9 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -13,6 +13,10 @@ src-$(CONFIG_WANT_BUTTONS) += buttons.c
+ src-$(CONFIG_WANT_TMCUART) += tmcuart.c
+ src-$(CONFIG_WANT_NEOPIXEL) += neopixel.c
+ src-$(CONFIG_WANT_PULSE_COUNTER) += pulse_counter.c
++src-$(CONFIG_WANT_QUADRATURE) += quadrature.c
++dirs-$(CONFIG_P3_BOARD) += src/p3board
++src-$(CONFIG_P3_BOARD) += p3board/p3_board.c p3board/p3_heater_guard.c
++src-$(CONFIG_P3_TOUCH) += p3board/p3_touch.c
+ src-$(CONFIG_WANT_ST7920) += lcd_st7920.c
+ src-$(CONFIG_WANT_HD44780) += lcd_hd44780.c
+ src-$(CONFIG_WANT_SOFTWARE_SPI) += spi_software.c
+diff --git a/src/p3board/Kconfig b/src/p3board/Kconfig
+new file mode 100644
+index 000000000..99009af0c
+--- /dev/null
++++ b/src/p3board/Kconfig
+@@ -0,0 +1,47 @@
++# Board support for the P3 control board (STM32F411). Kept in its own directory so that upstream
++# updates touch at most the single "source" line in src/Kconfig and one line in src/Makefile.
++
++config P3_BOARD
++    bool "P3 control board support (power, power LED, LCD init, CM3 flash mode)"
++    depends on MACH_STM32F411
++    default n
++    help
++        Switches the board's power enables on at MCU start, drives the
++        power-button LED (red until the CM3 runs, then green), initialises
++        the LCD controller and keeps the CM3 in USB-boot (flash) mode when
++        the button under the splice core is held at power-up. Runs without
++        any host configuration. Do not use these pins in printer.cfg:
++        PB4 PB5 PB6 PB7 PB8 PD1 PD2 PD3 PD4 PE2 PE12.
++
++config P3_HEATER_MAX_PWM_PERMILLE
++    int "P3 splice heater: maximum PWM duty (permille)"
++    depends on P3_BOARD
++    default 800
++    help
++        MCU hard limit for the splice heater on PA15 (hardware PWM).
++        Splicing uses 700. Above this the MCU shuts down.
++config P3_HEATER_MAX_ON_MS
++    int "P3 splice heater: maximum on-time per activation (ms)"
++    depends on P3_BOARD
++    default 12000
++config P3_HEATER_MIN_OFF_MS
++    int "P3 splice heater: minimum off-time between activations (ms)"
++    depends on P3_BOARD
++    default 5000
++config P3_HEATER_BUDGET_MS
++    int "P3 splice heater: maximum total on-time per window (ms)"
++    depends on P3_BOARD
++    default 40000
++config P3_HEATER_WINDOW_MS
++    int "P3 splice heater: budget window (ms)"
++    depends on P3_BOARD
++    default 120000
++
++config P3_TOUCH
++    bool "P3 resistive touch panel (4-wire)"
++    depends on P3_BOARD && WANT_ADC
++    default y
++    help
++        MCU side of the P3 screen's 4-wire resistive touch panel (PA0-PA3
++        on the P3): command config_resistive_touch, reports raw position
++        and pressure values to the host module p3_touch.
+diff --git a/src/p3board/p3_board.c b/src/p3board/p3_board.c
+new file mode 100644
+index 000000000..6e117908b
+--- /dev/null
++++ b/src/p3board/p3_board.c
+@@ -0,0 +1,301 @@
++// Board support for the P3 control board (STM32F411): power enables, power-button LED, LCD controller
++// init and the CM3 flash (USB boot) mode. Runs on its own from MCU reset, before the host connects, and
++// keeps running in Klipper's shutdown state (tasks are woken at least every 100 ms).
++//
++// Pins used here must not be configured in printer.cfg:
++//   PB7, PE12          power enables (PB7 at once, PE12 staged 0.5 s later)
++//   PB4 / PB5          power-button LED green / red
++//   PE2                rpi_alive input (the CM3 drives it high once it runs)
++//   PB8                CM3 USB-boot line: reads the button under the splice core; driven low otherwise
++//   PD2, PD4, PD3, PB6 LCD controller (ILI9806E) 3-wire 9-bit SPI: CS, SCL, SDA; PB6 panel enable
++//   PD1                LCD controller data out (input, not used)
++// The power button (PC12) is left to the host (e.g. [gcode_button]).
++//
++// ROM bootloader entry that keeps the CM3 powered (p3board_rom_bootloader, used by bootloader_request):
++// PB7 is the CM3 supply enable. After a reset, or in the ROM bootloader, nobody drives it and the CM3
++// supply sags (eMMC errors on the CM3 while flashing). So the pin configuration of PB6/PB7 is locked
++// (GPIO LCKR, holds until the next reset), everything else is put back to its reset state, and the MCU
++// jumps into the ROM bootloader without a reset. SysTick LOAD/VAL must be cleared too, otherwise the
++// bootloader's baud-rate detection fails (measured on the unit).
++//
++// Copyright (C) 2026  P3 port contributors
++//
++// This file may be distributed under the terms of the GNU GPLv3 license.
++
++#include "board/gpio.h" // gpio_out_setup
++#include "board/internal.h" // GPIO
++#include "board/irq.h" // irq_disable
++#include "board/misc.h" // timer_read_time
++#include "compiler.h" // ARRAY_SIZE
++#include "generic/armcm_timer.h" // udelay
++#include "command.h" // DECL_CONSTANT
++#include "sched.h" // DECL_INIT
++
++#define PIN_PWR_MAIN   GPIO('B', 7)
++#define PIN_PWR_AUX    GPIO('E', 12)
++#define PIN_LED_GREEN  GPIO('B', 4)
++#define PIN_LED_RED    GPIO('B', 5)
++#define PIN_RPI_ALIVE  GPIO('E', 2)
++#define PIN_USB_BOOT   GPIO('B', 8)
++#define PIN_LCD_CS     GPIO('D', 2)
++#define PIN_LCD_SCL    GPIO('D', 4)
++#define PIN_LCD_SDA    GPIO('D', 3)
++#define PIN_LCD_EN     GPIO('B', 6)
++
++#define AUX_DELAY_US    500000  // PE12 0.5 s after PB7
++#define LCD_DELAY_US     50000  // panel supply settle before the init sequence
++#define LCD_SLEEPOUT_US 120000  // after "sleep out" (0x11)
++#define FLASH_BLINK_US  250000
++
++// ILI9806E init sequence for the panel:
++// LCD_CMD(c) starts a command, the following bytes are its parameters.
++#define LCD_CMD 0x100
++static const uint16_t lcd_init_seq[] = {
++    LCD_CMD|0xff, 0xff, 0x98, 0x06, 0x04, 0x01,                      // page 1
++    LCD_CMD|0x08, 0x10, LCD_CMD|0x21, 0x01, LCD_CMD|0x30, 0x02,
++    LCD_CMD|0x31, 0x02, LCD_CMD|0x50, 0x78, LCD_CMD|0x51, 0x78,
++    LCD_CMD|0x60, 0x05, LCD_CMD|0x61, 0x00, LCD_CMD|0x62, 0x06,
++    LCD_CMD|0x63, 0x03, LCD_CMD|0x40, 0x10, LCD_CMD|0x41, 0x22,
++    LCD_CMD|0x42, 0x03, LCD_CMD|0x43, 0x09, LCD_CMD|0x44, 0x06,
++    LCD_CMD|0xff, 0xff, 0x98, 0x06, 0x04, 0x01,                      // gamma
++    LCD_CMD|0xa0, 0x00, LCD_CMD|0xa1, 0x05, LCD_CMD|0xa2, 0x0b,
++    LCD_CMD|0xa3, 0x10, LCD_CMD|0xa4, 0x07, LCD_CMD|0xa5, 0x1e,
++    LCD_CMD|0xa6, 0x0a, LCD_CMD|0xa7, 0x09, LCD_CMD|0xa8, 0x02,
++    LCD_CMD|0xa9, 0x09, LCD_CMD|0xaa, 0x02, LCD_CMD|0xab, 0x06,
++    LCD_CMD|0xac, 0x0d, LCD_CMD|0xad, 0x35, LCD_CMD|0xae, 0x31,
++    LCD_CMD|0xaf, 0x00,
++    LCD_CMD|0xc0, 0x00, LCD_CMD|0xc1, 0x03, LCD_CMD|0xc2, 0x0a,
++    LCD_CMD|0xc3, 0x0f, LCD_CMD|0xc4, 0x08, LCD_CMD|0xc5, 0x18,
++    LCD_CMD|0xc6, 0x0a, LCD_CMD|0xc7, 0x09, LCD_CMD|0xc8, 0x05,
++    LCD_CMD|0xc9, 0x09, LCD_CMD|0xca, 0x06, LCD_CMD|0xcb, 0x06,
++    LCD_CMD|0xcc, 0x0c, LCD_CMD|0xcd, 0x28, LCD_CMD|0xce, 0x24,
++    LCD_CMD|0xcf, 0x00,
++    LCD_CMD|0xff, 0xff, 0x98, 0x06, 0x04, 0x06,                      // page 6: GIP timing
++    LCD_CMD|0x00, 0x3c, LCD_CMD|0x01, 0x06, LCD_CMD|0x02, 0x00,
++    LCD_CMD|0x03, 0x00, LCD_CMD|0x04, 0x0d, LCD_CMD|0x05, 0x0d,
++    LCD_CMD|0x06, 0x80, LCD_CMD|0x07, 0x04, LCD_CMD|0x08, 0x03,
++    LCD_CMD|0x09, 0x00, LCD_CMD|0x0a, 0x00, LCD_CMD|0x0b, 0x00,
++    LCD_CMD|0x0c, 0x0d, LCD_CMD|0x0d, 0x0d, LCD_CMD|0x0e, 0x00,
++    LCD_CMD|0x0f, 0x00, LCD_CMD|0x10, 0x50, LCD_CMD|0x11, 0xd0,
++    LCD_CMD|0x12, 0x00, LCD_CMD|0x13, 0x00, LCD_CMD|0x14, 0x00,
++    LCD_CMD|0x15, 0xc0, LCD_CMD|0x16, 0x08, LCD_CMD|0x17, 0x00,
++    LCD_CMD|0x18, 0x00, LCD_CMD|0x19, 0x00, LCD_CMD|0x1a, 0x00,
++    LCD_CMD|0x1b, 0x00, LCD_CMD|0x1c, 0x48, LCD_CMD|0x1d, 0x00,
++    LCD_CMD|0x20, 0x01, LCD_CMD|0x21, 0x23, LCD_CMD|0x22, 0x45,
++    LCD_CMD|0x23, 0x67, LCD_CMD|0x24, 0x01, LCD_CMD|0x25, 0x23,
++    LCD_CMD|0x26, 0x45, LCD_CMD|0x27, 0x67,
++    LCD_CMD|0x30, 0x13, LCD_CMD|0x31, 0x22, LCD_CMD|0x32, 0xdd,
++    LCD_CMD|0x33, 0xcc, LCD_CMD|0x34, 0xbb, LCD_CMD|0x35, 0xaa,
++    LCD_CMD|0x36, 0x22, LCD_CMD|0x37, 0x26, LCD_CMD|0x38, 0x72,
++    LCD_CMD|0x39, 0xff, LCD_CMD|0x3a, 0x22, LCD_CMD|0x3b, 0xee,
++    LCD_CMD|0x3c, 0x22, LCD_CMD|0x3d, 0x22, LCD_CMD|0x3e, 0x22,
++    LCD_CMD|0x3f, 0x22, LCD_CMD|0x40, 0x22,
++    LCD_CMD|0xff, 0xff, 0x98, 0x06, 0x04, 0x01,
++    LCD_CMD|0x52, 0x00, LCD_CMD|0x53, 0x61,
++    LCD_CMD|0xff, 0xff, 0x98, 0x06, 0x04, 0x00,                      // page 0
++    LCD_CMD|0x11, 0x00,                                              // sleep out
++};
++static const uint16_t lcd_on_seq[] = { LCD_CMD|0x29, 0x00 };         // display on
++
++enum { LCD_WAIT_POWER, LCD_INIT, LCD_SLEEPOUT, LCD_DONE };
++
++static struct {
++    struct gpio_out pwr_main, pwr_aux, led_green, led_red, usb_boot;
++    struct gpio_out lcd_cs, lcd_scl, lcd_sda, lcd_en;
++    struct gpio_in rpi_alive, usb_in;
++    uint32_t t0, t_lcd, t_blink, t_sample;
++    uint16_t lcd_pos;
++    uint8_t started, usb_samples, usb_high, flash_mode, aux_on, lcd_state, blink;
++} p3;
++
++// One 9-bit transfer: flag bit (0 = command, 1 = data), then 8 bits MSB first; SDA changes while SCL
++// is low, the controller samples on the rising edge. 25 us half periods work; 5 us
++// (100 kHz) is still far below the controller's limit and keeps each task call short.
++static void
++lcd_xfer(uint16_t w)
++{
++    uint32_t bits = ((w & LCD_CMD) ? 0 : 0x100) | (w & 0xff), m;
++    gpio_out_write(p3.lcd_cs, 0);
++    gpio_out_write(p3.lcd_scl, 0);
++    udelay(10);
++    for (m = 0x100; m; m >>= 1) {
++        gpio_out_write(p3.lcd_scl, 0);
++        gpio_out_write(p3.lcd_sda, !!(bits & m));
++        udelay(5);
++        gpio_out_write(p3.lcd_scl, 1);
++        udelay(5);
++    }
++    gpio_out_write(p3.lcd_scl, 0);
++    gpio_out_write(p3.lcd_sda, 0);
++    gpio_out_write(p3.lcd_cs, 1);
++}
++
++// Init functions only set pins: Klipper's own timer_init (also a DECL_INIT, in no fixed order) resets the
++// cycle counter, so timer_read_time() and udelay() must not be used here. Everything timed starts with
++// the first task call, which runs after all init functions.
++void
++p3board_init(void)
++{
++    // CM3 flash mode: the button under the splice core pulls the CM3's USB-boot line high (seen on PB8).
++    // Keep PB8 an input until the task has sampled it.
++    p3.usb_in = gpio_in_setup(PIN_USB_BOOT, -1);
++    p3.led_red = gpio_out_setup(PIN_LED_RED, 1);
++    p3.led_green = gpio_out_setup(PIN_LED_GREEN, 0);
++    p3.rpi_alive = gpio_in_setup(PIN_RPI_ALIVE, -1);
++    p3.lcd_cs = gpio_out_setup(PIN_LCD_CS, 1);
++    p3.lcd_scl = gpio_out_setup(PIN_LCD_SCL, 0);
++    p3.lcd_sda = gpio_out_setup(PIN_LCD_SDA, 0);
++    p3.lcd_en = gpio_out_setup(PIN_LCD_EN, 0);
++    p3.pwr_main = gpio_out_setup(PIN_PWR_MAIN, 1);       // CM3 and board supply: on at once
++    p3.pwr_aux = gpio_out_setup(PIN_PWR_AUX, 0);
++    p3.lcd_state = LCD_WAIT_POWER;
++}
++DECL_INIT(p3board_init);
++
++void
++p3board_task(void)
++{
++    uint32_t now = timer_read_time();
++    if (!p3.started) {
++        p3.started = 1;
++        p3.t0 = p3.t_blink = p3.t_sample = now;
++    }
++
++    // sample PB8 eight times, 0.5 ms apart (high on at least 6 = button held), then decide once
++    if (p3.usb_samples < 8 && !timer_is_before(now, p3.t_sample + timer_from_us(500))) {
++        p3.t_sample = now;
++        p3.usb_high += gpio_in_read(p3.usb_in);
++        if (++p3.usb_samples == 8) {
++            p3.flash_mode = p3.usb_high >= 6;
++            if (!p3.flash_mode)
++                p3.usb_boot = gpio_out_setup(PIN_USB_BOOT, 0);   // normal eMMC boot
++        }
++    }
++
++    if (!p3.aux_on && !timer_is_before(now, p3.t0 + timer_from_us(AUX_DELAY_US))) {
++        gpio_out_write(p3.pwr_aux, 1);
++        p3.aux_on = 1;
++    }
++
++    switch (p3.lcd_state) {
++    case LCD_WAIT_POWER:
++        if (!timer_is_before(now, p3.t0 + timer_from_us(LCD_DELAY_US)))
++            p3.lcd_state = LCD_INIT;
++        break;
++    case LCD_INIT: {
++        // a few transfers per call (~0.1 ms each): Klipper's command handling runs in the same task
++        // loop, so a task must never block for long
++        uint8_t n = 4;
++        while (n-- && p3.lcd_pos < ARRAY_SIZE(lcd_init_seq))
++            lcd_xfer(lcd_init_seq[p3.lcd_pos++]);
++        if (p3.lcd_pos >= ARRAY_SIZE(lcd_init_seq)) {
++            p3.t_lcd = timer_read_time();
++            p3.lcd_state = LCD_SLEEPOUT;
++        }
++        break;
++    }
++    case LCD_SLEEPOUT:
++        if (!timer_is_before(now, p3.t_lcd + timer_from_us(LCD_SLEEPOUT_US))) {
++            uint8_t k;
++            for (k = 0; k < ARRAY_SIZE(lcd_on_seq); k++)
++                lcd_xfer(lcd_on_seq[k]);
++            gpio_out_write(p3.lcd_en, 1);
++            p3.lcd_state = LCD_DONE;
++        }
++        break;
++    }
++
++    // until the start-up work is done (about 0.6 s), run again right away instead of on the next
++    // 100 ms periodic wake-up
++    if (p3.lcd_state != LCD_DONE || !p3.aux_on || p3.usb_samples < 8)
++        sched_wake_tasks();
++
++    if (p3.usb_samples < 8)
++        return;                                          // LED stays red until flash mode is decided
++    if (p3.flash_mode) {
++        // flash mode: red and green alternate
++        if (!timer_is_before(now, p3.t_blink + timer_from_us(FLASH_BLINK_US))) {
++            p3.t_blink = now;
++            p3.blink = !p3.blink;
++            gpio_out_write(p3.led_red, p3.blink);
++            gpio_out_write(p3.led_green, !p3.blink);
++        }
++        return;
++    }
++    // power LED: red until the CM3 runs (rpi_alive high), then green
++    uint8_t up = gpio_in_read(p3.rpi_alive);
++    gpio_out_write(p3.led_green, up);
++    gpio_out_write(p3.led_red, !up);
++}
++DECL_TASK(p3board_task);
++
++// Tells the host (and p3-mcu, through Moonraker's mcu_constants) that a serial bootloader request
++// keeps the CM3 powered; without it a request would reset into the bootloader with PB7 floating.
++DECL_CONSTANT("P3_ROM_BOOTLOADER", 1);
++
++// Enter the STM32 ROM bootloader (system memory) without a reset, keeping PB6/PB7 driven high.
++void
++p3board_rom_bootloader(void)
++{
++    irq_disable();
++    SysTick->CTRL = 0;
++    SysTick->LOAD = 0;
++    SysTick->VAL = 0;
++    uint32_t i;
++    for (i = 0; i < ARRAY_SIZE(NVIC->ICER); i++) {
++        NVIC->ICER[i] = 0xffffffff;
++        NVIC->ICPR[i] = 0xffffffff;
++    }
++    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
++
++    // PB7 (CM3 supply) and PB6 (panel enable): output high, then lock their configuration
++    uint32_t keep = (1 << 6) | (1 << 7);
++    GPIOB->BSRR = keep;
++    GPIOB->MODER = (GPIOB->MODER & ~(0xf << 12)) | (0x5 << 12);
++    GPIOB->LCKR = GPIO_LCKR_LCKK | keep;
++    GPIOB->LCKR = keep;
++    GPIOB->LCKR = GPIO_LCKR_LCKK | keep;
++    (void)GPIOB->LCKR;
++    (void)GPIOB->LCKR;
++
++    // clocks back to reset state: SYSCLK from HSI, PLL off and reset
++    RCC->CR |= RCC_CR_HSION;
++    while (!(RCC->CR & RCC_CR_HSIRDY))
++        ;
++    RCC->CFGR = 0;
++    while (RCC->CFGR & RCC_CFGR_SWS)
++        ;
++    RCC->CR &= ~RCC_CR_PLLON;
++    RCC->PLLCFGR = 0x24003010;
++    RCC->CIR = 0;
++
++    // peripherals and GPIO ports to reset state; port B by hand (the locked pins keep their mode)
++    RCC->APB1RSTR = 0xffffffff;
++    RCC->APB1RSTR = 0;
++    RCC->APB2RSTR = 0xffffffff;
++    RCC->APB2RSTR = 0;
++    uint32_t ports = (RCC_AHB1RSTR_GPIOARST | RCC_AHB1RSTR_GPIOCRST | RCC_AHB1RSTR_GPIODRST
++                      | RCC_AHB1RSTR_GPIOERST | RCC_AHB1RSTR_GPIOHRST);
++    RCC->AHB1RSTR = ports;
++    RCC->AHB1RSTR = 0;
++    GPIOB->MODER = 0x00000280;
++    GPIOB->OTYPER = 0;
++    GPIOB->PUPDR = 0x00000100;
++    GPIOB->ODR = keep;
++
++    // system memory at 0, bootloader vector table, jump
++    RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
++    (void)RCC->APB2ENR;
++    SYSCFG->MEMRMP = 1;
++    SCB->VTOR = 0x1fff0000;
++    uint32_t sp = *(volatile uint32_t *)0x1fff0000;
++    uint32_t pc = *(volatile uint32_t *)0x1fff0004;
++    asm volatile("msr control, %0\n"
++                 "isb\n"
++                 "msr msp, %1\n"
++                 "cpsie i\n"
++                 "bx %2\n"
++                 : : "r"(0), "r"(sp), "r"(pc) : "memory");
++    for (;;)
++        ;
++}
+diff --git a/src/p3board/p3_heater_guard.c b/src/p3board/p3_heater_guard.c
+new file mode 100644
+index 000000000..4211947ea
+--- /dev/null
++++ b/src/p3board/p3_heater_guard.c
+@@ -0,0 +1,136 @@
++// Hard safety limits for the P3 splice heater (PA15, TIM2_CH1 hardware PWM), enforced on the MCU.
++//
++// Splice heating is open loop (no thermistor), and a hardware PWM keeps running if the firmware hangs. This guard
++// watches the real output every 10 ms, whatever the host configured, and calls Klipper's shutdown()
++// (which forces all PWM outputs to their default, i.e. heater off) when
++//   - the duty cycle is above CONFIG_P3_HEATER_MAX_PWM_PERMILLE (or PA15 is a plain GPIO output driven high),
++//   - one activation lasts longer than CONFIG_P3_HEATER_MAX_ON_MS,
++//   - it is switched on again less than CONFIG_P3_HEATER_MIN_OFF_MS after it went off,
++//   - the total on-time within the last CONFIG_P3_HEATER_WINDOW_MS exceeds CONFIG_P3_HEATER_BUDGET_MS.
++// The limits are compile-time (Kconfig), so printer.cfg cannot raise them; they are exported as constants
++// so the host module (klippy/extras/p3_heater.py) can check that its own, lower limits fit. After an MCU
++// reset the guard assumes the heater was just switched off (the minimum off time applies again).
++//
++// This file may be distributed under the terms of the GNU GPLv3 license.
++
++#include "autoconf.h" // CONFIG_P3_HEATER_*
++#include "board/internal.h" // TIM2, GPIOA
++#include "board/irq.h" // irq_save
++#include "board/misc.h" // timer_read_time
++#include "command.h" // shutdown, DECL_CONSTANT
++#include "sched.h" // sched_add_timer
++
++#define SAMPLE_US 10000
++#define NHIST 32            // on-intervals kept for the budget window (min off time bounds the count)
++
++DECL_CONSTANT("P3_HEATER_MAX_PWM_PERMILLE", CONFIG_P3_HEATER_MAX_PWM_PERMILLE);
++DECL_CONSTANT("P3_HEATER_MAX_ON_MS", CONFIG_P3_HEATER_MAX_ON_MS);
++DECL_CONSTANT("P3_HEATER_MIN_OFF_MS", CONFIG_P3_HEATER_MIN_OFF_MS);
++DECL_CONSTANT("P3_HEATER_BUDGET_MS", CONFIG_P3_HEATER_BUDGET_MS);
++DECL_CONSTANT("P3_HEATER_WINDOW_MS", CONFIG_P3_HEATER_WINDOW_MS);
++
++static struct {
++    struct timer timer;
++    uint32_t last_ticks, ticks_rem, ms;      // own millisecond clock (does not wrap like the 96 MHz timer)
++    uint32_t on_since, off_since;
++    uint32_t hist_start[NHIST], hist_end[NHIST];
++    uint8_t hist_pos, hist_n, on;
++} hg;
++
++// current heater duty in permille: hardware PWM on PA15 (AF1 = TIM2_CH1), or PA15 as a plain output
++static uint32_t
++heater_permille(void)
++{
++    uint32_t mode = (GPIOA->MODER >> (15 * 2)) & 3;
++    if (mode == 1)                                     // GPIO output: on = 100 %
++        return (GPIOA->ODR & (1 << 15)) ? 1000 : 0;
++    if (mode != 2 || ((GPIOA->AFR[1] >> ((15 - 8) * 4)) & 0xf) != 1 || !(TIM2->CR1 & TIM_CR1_CEN))
++        return 0;
++    uint32_t top = (uint32_t)TIM2->ARR + 1, ccr = TIM2->CCR1;
++    if (ccr >= top)
++        return 1000;
++    return ccr * 1000 / top;
++}
++
++static uint32_t
++on_ms_in_window(void)
++{
++    uint32_t from = hg.ms - CONFIG_P3_HEATER_WINDOW_MS, sum = 0, i;
++    for (i = 0; i < hg.hist_n; i++) {
++        uint32_t s = hg.hist_start[i], e = hg.hist_end[i];
++        if ((int32_t)(e - from) <= 0)
++            continue;
++        if ((int32_t)(s - from) < 0)
++            s = from;
++        sum += e - s;
++    }
++    if (hg.on)
++        sum += hg.ms - ((int32_t)(hg.on_since - from) < 0 ? from : hg.on_since);
++    return sum;
++}
++
++static uint_fast8_t
++heater_guard_event(struct timer *t)
++{
++    uint32_t now = timer_read_time(), dt = now - hg.last_ticks + hg.ticks_rem;
++    uint32_t per_ms = CONFIG_CLOCK_FREQ / 1000;
++    hg.last_ticks = now;
++    hg.ms += dt / per_ms;
++    hg.ticks_rem = dt % per_ms;
++
++    uint32_t pm = heater_permille();
++    if (pm > CONFIG_P3_HEATER_MAX_PWM_PERMILLE)
++        shutdown("P3 heater: power above the MCU limit");
++    if (pm && !hg.on) {
++        if (hg.ms - hg.off_since < CONFIG_P3_HEATER_MIN_OFF_MS)
++            shutdown("P3 heater: switched on again too soon");
++        hg.on = 1;
++        hg.on_since = hg.ms;
++    } else if (!pm && hg.on) {
++        hg.on = 0;
++        hg.off_since = hg.ms;
++        hg.hist_start[hg.hist_pos] = hg.on_since;
++        hg.hist_end[hg.hist_pos] = hg.ms;
++        hg.hist_pos = (hg.hist_pos + 1) % NHIST;
++        if (hg.hist_n < NHIST)
++            hg.hist_n++;
++    }
++    if (hg.on && hg.ms - hg.on_since > CONFIG_P3_HEATER_MAX_ON_MS)
++        shutdown("P3 heater: on longer than the MCU limit");
++    if (hg.on && on_ms_in_window() > CONFIG_P3_HEATER_BUDGET_MS)
++        shutdown("P3 heater: on-time budget exceeded");
++
++    t->waketime += timer_from_us(SAMPLE_US);
++    return SF_RESCHEDULE;
++}
++
++static void
++heater_guard_start(void)
++{
++    hg.last_ticks = timer_read_time();
++    hg.ticks_rem = 0;
++    hg.ms = hg.off_since = 0;              // after a reset: as if the heater had just gone off
++    hg.on = hg.hist_n = hg.hist_pos = 0;
++    hg.timer.func = heater_guard_event;
++    hg.timer.waketime = hg.last_ticks + timer_from_us(SAMPLE_US);
++    sched_add_timer(&hg.timer);
++}
++
++// Started from the first task call, not from a DECL_INIT: Klipper's timer_init (also a DECL_INIT, in no
++// fixed order) resets the cycle counter and would leave a timer added before it out of order in the timer
++// list (later PWM events would never run).
++void
++p3_heater_guard_task(void)
++{
++    static uint8_t started;
++    if (started)
++        return;
++    started = 1;
++    irqstatus_t flag = irq_save();
++    heater_guard_start();
++    irq_restore(flag);
++}
++DECL_TASK(p3_heater_guard_task);
++
++// Klipper's shutdown clears all timers; PWM outputs are forced to their default (off) and cannot be
++// commanded until the host restarts the MCU, which runs the init above again.
+diff --git a/src/p3board/p3_touch.c b/src/p3board/p3_touch.c
+new file mode 100644
+index 000000000..088319029
+--- /dev/null
++++ b/src/p3board/p3_touch.c
+@@ -0,0 +1,218 @@
++// 4-wire resistive touch panel on PA0, PA1, PA2, PA3, read Adafruit-style:
++//   plate A = pin_a1 / pin_a2, plate B = pin_b1 / pin_b2
++//   read A: a1 high, a2 low, b2 floating, ADC on b1     (position along plate A, the 800 px axis)
++//   read B: b1 high, b2 low, a2 floating, ADC on a1     (position along plate B, the 480 px axis)
++//   pressure: b1 high, a2 low, ADC on a1 (z1) and b2 (z2): (z2 / z1 - 1) * A * 2.5 / 65536
++// Each sample: 3 x (read A, read B), mean of the two closest of three per axis; if A < min_a or
++// B < min_b there is no touch (pressure 2000), else the pressure is measured.
++// Both plates are briefly driven low before each read and the floating pin has
++// a pull-down: on the real panel an untouched floating plate otherwise reads 1500-3300 of 4095 (phantom
++// touches); with this an untouched panel reads ~0.
++// Values are scaled to 16 bit (12-bit ADC << 4 | >> 8), so the thresholds
++// apply unchanged. The MCU only measures; thresholds, scaling and gestures are done on the host.
++// Reports "resistive_touch_state" while the panel may be touched and once after it is released.
++//
++// Copyright (C) 2026  P3 port contributors
++//
++// This file may be distributed under the terms of the GNU GPLv3 license.
++
++#include "basecmd.h" // oid_alloc
++#include "board/gpio.h" // gpio_adc_setup
++#include "board/irq.h" // irq_disable
++#include "board/misc.h" // timer_read_time
++#include "command.h" // DECL_COMMAND
++#include "generic/armcm_timer.h" // udelay
++#include "sched.h" // struct timer
++
++#define SETTLE_US 20            // wait after switching the plates
++#define DISCHARGE_US 5          // both plates low before each read
++#define NO_TOUCH 2000           // pressure value when the position check fails
++
++struct resistive_touch {
++    struct timer timer;
++    uint32_t rest_ticks;
++    uint32_t pin_a1, pin_a2, pin_b1, pin_b2;
++    uint16_t min_a, min_b;
++    uint8_t flags;
++};
++
++enum { RT_ACTIVE = 1 << 0, RT_REPORTED = 1 << 1 };
++
++static struct task_wake touch_wake;
++
++static uint_fast8_t
++touch_event(struct timer *t)
++{
++    sched_wake_task(&touch_wake);
++    t->waketime += container_of(t, struct resistive_touch, timer)->rest_ticks;
++    return SF_RESCHEDULE;
++}
++
++void
++command_config_resistive_touch(uint32_t *args)
++{
++    struct resistive_touch *rt = oid_alloc(args[0], command_config_resistive_touch
++                                           , sizeof(*rt));
++    rt->pin_a1 = args[1];
++    rt->pin_a2 = args[2];
++    rt->pin_b1 = args[3];
++    rt->pin_b2 = args[4];
++    rt->min_a = args[5];
++    rt->min_b = args[6];
++    rt->timer.func = touch_event;
++    // check the pins once (shuts down on an invalid ADC pin)
++    gpio_adc_setup(rt->pin_a1);
++    gpio_adc_setup(rt->pin_b1);
++    gpio_adc_setup(rt->pin_b2);
++    gpio_in_setup(rt->pin_a1, -1);
++    gpio_in_setup(rt->pin_a2, -1);
++    gpio_in_setup(rt->pin_b1, -1);
++    gpio_in_setup(rt->pin_b2, -1);
++}
++DECL_COMMAND(command_config_resistive_touch,
++             "config_resistive_touch oid=%c a1_pin=%u a2_pin=%u b1_pin=%u b2_pin=%u"
++             " min_a=%hu min_b=%hu");
++
++void
++command_resistive_touch_start(uint32_t *args)
++{
++    struct resistive_touch *rt = oid_lookup(args[0], command_config_resistive_touch);
++    sched_del_timer(&rt->timer);
++    rt->timer.waketime = args[1];
++    rt->rest_ticks = args[2];
++    rt->flags = RT_ACTIVE;
++    sched_add_timer(&rt->timer);
++}
++DECL_COMMAND(command_resistive_touch_start,
++             "resistive_touch_start oid=%c clock=%u rest_ticks=%u");
++
++static uint16_t
++adc_read16(uint32_t pin)
++{
++    struct gpio_adc g = gpio_adc_setup(pin);
++    while (gpio_adc_sample(g))
++        ;
++    uint16_t v = gpio_adc_read(g);          // 12 bit
++    return (v << 4) | (v >> 8);             // 12 -> 16 bit
++}
++
++// Both plates low for a moment: an untouched plate floats and keeps charge from the previous step or
++// picks it up from the other plate (measured on the P3: 1500-3300 of 4095 instead of ~0).
++static void
++plates_discharge(struct resistive_touch *rt)
++{
++    gpio_out_setup(rt->pin_a1, 0);
++    gpio_out_setup(rt->pin_a2, 0);
++    gpio_out_setup(rt->pin_b1, 0);
++    gpio_out_setup(rt->pin_b2, 0);
++    udelay(DISCHARGE_US);
++}
++
++// drive pin `hi` high and `lo` low, `fl` input with pull-down (keeps an untouched plate at 0), read `rd`
++static uint16_t
++plate_read(struct resistive_touch *rt, uint32_t hi, uint32_t lo, uint32_t rd, uint32_t fl)
++{
++    plates_discharge(rt);
++    gpio_in_setup(fl, -1);
++    gpio_adc_setup(rd);
++    gpio_out_setup(hi, 1);
++    udelay(SETTLE_US);
++    return adc_read16(rd);
++}
++
++static uint16_t
++mean_closest(uint16_t *v)
++{
++    // mean of the two closest of three
++    int32_t d01 = v[0] - v[1], d12 = v[1] - v[2], d20 = v[2] - v[0];
++    if (d01 < 0) d01 = -d01;
++    if (d12 < 0) d12 = -d12;
++    if (d20 < 0) d20 = -d20;
++    if (d01 < d12 && d01 < d20)
++        return (v[0] + v[1]) / 2;
++    if (d12 < d20)
++        return (v[1] + v[2]) / 2;
++    return (v[0] + v[2]) / 2;
++}
++
++static void
++touch_release_pins(struct resistive_touch *rt)
++{
++    // inputs with pull-down between samples: the plates stay discharged
++    gpio_in_setup(rt->pin_a1, -1);
++    gpio_in_setup(rt->pin_a2, -1);
++    gpio_in_setup(rt->pin_b1, -1);
++    gpio_in_setup(rt->pin_b2, -1);
++}
++
++static void
++touch_sample(uint8_t oid, struct resistive_touch *rt)
++{
++    uint16_t a[3], b[3];
++    uint_fast8_t i;
++    for (i = 0; i < 3; i++) {
++        a[i] = plate_read(rt, rt->pin_a1, rt->pin_a2, rt->pin_b1, rt->pin_b2);
++        b[i] = plate_read(rt, rt->pin_b1, rt->pin_b2, rt->pin_a1, rt->pin_a2);
++    }
++    uint16_t pa = mean_closest(a), pb = mean_closest(b);
++    uint32_t z = NO_TOUCH;
++    if (pa >= rt->min_a && pb >= rt->min_b) {
++        // pressure: a fresh read A, then b1 high, a2 low, ADC on a1 and b2
++        uint32_t xa = plate_read(rt, rt->pin_a1, rt->pin_a2, rt->pin_b1, rt->pin_b2);
++        plates_discharge(rt);
++        gpio_adc_setup(rt->pin_a1);
++        gpio_adc_setup(rt->pin_b2);
++        gpio_out_setup(rt->pin_b1, 1);
++        udelay(SETTLE_US);
++        uint32_t z1 = adc_read16(rt->pin_a1);
++        uint32_t z2 = adc_read16(rt->pin_b2);
++        if (z1 < 1)
++            z1 = 1;
++        if (xa < 1)
++            xa = 1;
++        // (z2 / z1 - 1) * xa * 2.5 / 65536, negative -> 0, clamp 65535 (integer math)
++        if (z2 <= z1) {
++            z = 0;
++        } else {
++            uint64_t num = (uint64_t)(z2 - z1) * xa * 5;
++            uint64_t den = (uint64_t)z1 * 131072;
++            uint64_t r = (num + den / 2) / den;
++            z = r > 65535 ? 65535 : r;
++        }
++    }
++    touch_release_pins(rt);
++    uint8_t candidate = z < NO_TOUCH;
++    if (candidate || rt->flags & RT_REPORTED) {
++        sendf("resistive_touch_state oid=%c a=%hu b=%hu z=%hu", oid, pa, pb, (uint16_t)z);
++        if (candidate)
++            rt->flags |= RT_REPORTED;
++        else
++            rt->flags &= ~RT_REPORTED;
++    }
++}
++
++void
++resistive_touch_task(void)
++{
++    if (!sched_check_wake(&touch_wake))
++        return;
++    uint8_t oid;
++    struct resistive_touch *rt;
++    foreach_oid(oid, rt, command_config_resistive_touch) {
++        if (rt->flags & RT_ACTIVE)
++            touch_sample(oid, rt);
++    }
++}
++DECL_TASK(resistive_touch_task);
++
++void
++resistive_touch_shutdown(void)
++{
++    uint8_t oid;
++    struct resistive_touch *rt;
++    foreach_oid(oid, rt, command_config_resistive_touch) {
++        rt->flags = 0;
++        touch_release_pins(rt);
++    }
++}
++DECL_SHUTDOWN(resistive_touch_shutdown);
+diff --git a/src/quadrature.c b/src/quadrature.c
+new file mode 100644
+index 000000000..01aac1808
+--- /dev/null
++++ b/src/quadrature.c
+@@ -0,0 +1,127 @@
++// Quadrature (A/B) encoder decoding by polling two GPIO input pins
++//
++// The pins are sampled from a timer every poll_ticks; each valid
++// Gray-code step adds +1 or -1 to a signed position. A sample where
++// both channels changed at once (the encoder moved faster than the
++// poll rate) cannot be decoded and is counted as an error instead.
++//
++// This file may be distributed under the terms of the GNU GPLv3 license.
++
++#include "basecmd.h" // oid_alloc
++#include "board/gpio.h" // struct gpio_in
++#include "board/irq.h" // irq_disable
++#include "board/misc.h" // timer_read_time
++#include "command.h" // DECL_COMMAND
++#include "sched.h" // DECL_TASK
++
++struct quadrature {
++    struct timer timer;
++    uint32_t poll_ticks;
++    uint32_t sample_ticks, next_sample_time;
++    int32_t position;
++    uint32_t errors, last_change_time;
++    uint8_t state, flags;
++    struct gpio_in pin_a, pin_b;
++};
++
++enum {
++    QF_PENDING = 1,
++};
++
++// Position change for a transition from state (old << 2 | new),
++// state = (A << 1) | B.  Forward sequence: 00 -> 01 -> 11 -> 10 -> 00.
++// 0 = no change, 2 = invalid (both channels changed)
++static const int8_t quad_table[16] = {
++     0, +1, -1,  2,
++    -1,  0,  2, +1,
++    +1,  2,  0, -1,
++     2, -1, +1,  0,
++};
++
++static struct task_wake quadrature_wake;
++
++static inline uint8_t
++quadrature_read(struct quadrature *q)
++{
++    return (gpio_in_read(q->pin_a) ? 2 : 0) | (gpio_in_read(q->pin_b) ? 1 : 0);
++}
++
++static uint_fast8_t
++quadrature_event(struct timer *timer)
++{
++    struct quadrature *q = container_of(timer, struct quadrature, timer);
++
++    uint32_t time = q->timer.waketime;
++    uint8_t state = quadrature_read(q);
++    if (state != q->state) {
++        int8_t step = quad_table[(q->state << 2) | state];
++        if (step == 2)
++            q->errors++;
++        else
++            q->position += step;
++        q->state = state;
++        q->last_change_time = time;
++    }
++
++    if (timer_is_before(q->next_sample_time, time)) {
++        q->flags |= QF_PENDING;
++        q->next_sample_time = time + q->sample_ticks;
++        sched_wake_task(&quadrature_wake);
++    }
++
++    q->timer.waketime += q->poll_ticks;
++    return SF_RESCHEDULE;
++}
++
++void
++command_config_quadrature(uint32_t *args)
++{
++    struct quadrature *q = oid_alloc(
++        args[0], command_config_quadrature, sizeof(*q));
++    q->pin_a = gpio_in_setup(args[1], args[3]);
++    q->pin_b = gpio_in_setup(args[2], args[3]);
++    q->state = quadrature_read(q);
++    q->timer.func = quadrature_event;
++}
++DECL_COMMAND(command_config_quadrature,
++             "config_quadrature oid=%c a_pin=%u b_pin=%u pull_up=%c");
++
++void
++command_query_quadrature(uint32_t *args)
++{
++    struct quadrature *q = oid_lookup(args[0], command_config_quadrature);
++    sched_del_timer(&q->timer);
++    q->timer.waketime = args[1];
++    q->poll_ticks = args[2];
++    q->sample_ticks = args[3];
++    q->next_sample_time = q->timer.waketime; // report immediately
++    q->state = quadrature_read(q);
++    sched_add_timer(&q->timer);
++}
++DECL_COMMAND(command_query_quadrature,
++             "query_quadrature oid=%c clock=%u poll_ticks=%u sample_ticks=%u");
++
++void
++quadrature_task(void)
++{
++    if (!sched_check_wake(&quadrature_wake))
++        return;
++
++    uint8_t oid;
++    struct quadrature *q;
++    foreach_oid(oid, q, command_config_quadrature) {
++        if (!(q->flags & QF_PENDING))
++            continue;
++        irq_disable();
++        uint32_t waketime = q->timer.waketime;
++        int32_t position = q->position;
++        uint32_t errors = q->errors;
++        uint32_t change_time = q->last_change_time;
++        q->flags &= ~QF_PENDING;
++        irq_enable();
++        sendf("quadrature_state oid=%c next_clock=%u position=%i"
++              " errors=%u change_clock=%u",
++              oid, waketime, position, errors, change_time);
++    }
++}
++DECL_TASK(quadrature_task);
+-- 
+2.53.0
+

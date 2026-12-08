@@ -1,0 +1,19 @@
+[Unit]
+Description=P3 screen: filament input status and touch on the P3 display
+After=moonraker.service
+Wants=moonraker.service
+
+[Service]
+User=pi
+Group=video
+# keep the text console off the framebuffer while the screen program runs
+ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -q "frame buffer" $v/name && echo 0 > $v/bind; done; true'
+# homing / unloading from the input buttons (switched on 2026-11-29 after the touch calibration)
+Environment=P3_SCREEN_ACTIONS=1
+ExecStart=/usr/local/bin/p3-screen
+ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -q "frame buffer" $v/name && echo 1 > $v/bind; done; true'
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

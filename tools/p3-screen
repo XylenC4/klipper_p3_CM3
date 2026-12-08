@@ -1,0 +1,2102 @@
+#!/usr/bin/env python3
+# P3 screen: status of the 8 filament inputs on the P3's own display (/dev/fb0, 800x480) with touch,
+# a menu and the touch calibration.
+#
+# Main page, bottom 20 %: one button per input
+#   gray            no filament detected
+#   orange          filament detected, not homed      tap: home it (INPUT_HOME), long press: unload
+#   green           filament detected and homed       long press: unload (INPUT_UNLOAD)
+#   red, flashing   loading error (0.5 s)             tap: home again, long press: unload
+#   orange + "stop" homing / unloading in progress: press it again to stop (handled in Klipper by
+#                   p3_inputs); while one input runs, the others are dimmed and ignore taps
+# Input actions only run when enabled (--actions or P3_SCREEN_ACTIONS=1); otherwise taps are shown only.
+# "Menu" -> "Path calibration": guided PATH_CALIBRATE (p3_inputs): checklist, pick a loaded input, start;
+# the steps (cam, home_1, encoder, buffer, settle, encoder vs. drive steps, buffer min/max, home_2/home_1,
+# park) are shown as they run with the live encoder value, the running input's button stops it; two pages
+# ask to fix the filament end and to remove the fixation (Proceed = PATH_CALIBRATE_CONTINUE, Abort =
+# PATH_CALIBRATE_ABORT); the result can be applied (PATH_CALIBRATE_APPLY + SAVE_CONFIG) or discarded.
+# "Menu" -> "WiFi": networks of the WiFi adapter (nmcli, signal bars, connected / saved / secured / open), tap
+# one to connect (saved or open directly, secured with an on-screen keyboard; the password goes to nmcli on
+# stdin), Rescan, Disconnect. Needs the polkit rule 50-p3-screen-networkmanager.rules (install.sh).
+# "Menu" -> "Cutter test": p3_cutter pulses forward / back (power 30-100 %, 20-300 ms), Home, Cut (after
+# homing); live home switch, homed, last result.
+# "Menu" -> "Splice tuning": wizard around p3_splice: input A and B picked in
+# the bar, heat / compression / cooling as algorithm offsets (0.5 s / 0.5 mm / 0.5 s per unit, the real
+# value is shown), first piece length, push-out distance; Start needs "Tube in, end free". After each splice
+# the joint waits 100 mm past the outgoing gear: "Try again" (new values, the other way round) or "Push out"
+# (the buffer fills and the filament end comes out at the outlet to grab it; then "Feed 50 mm" as often as
+# needed and "Cut + retract" when the length is reached: path cleared), "Abort" leaves it in the path. STOP (and any press in
+# the bar) stops a running stage in Klipper (touch event), heater off at once.
+# "Menu" -> "Manual move": ingoing / outgoing drive toggles (both on = synchronous), -50 .. +50 mm at 2 / 5 /
+# 10 mm/s, motors off; tapping an input in the bar turns the cam to it (CAM_HOME first if needed); live encoder
+# and home_1 / home_2 / buffer min / max; locked while an input procedure runs or a calibration waits;
+# leaving the page switches the motors off.
+# "Menu" (top right) -> "Touch calibration": targets in the four corners and the centre, one after the
+# other; the fit (scaling, inversion, axis swap) is shown with the error per target and can be saved to
+# p3_touch_calibration.cfg (included by printer.cfg; Klipper restarts). While that file is still marked
+# "uncalibrated", the screen starts with the calibration.
+#
+# Data: Moonraker on localhost (objects p3_inputs, p3_touch, p3_cam, webhooks), polled 10x per second.
+#   p3-screen [--moonraker URL] [--fb /dev/fb0] [--actions] [--once FILE.png]
+import argparse, json, os, subprocess, sys, threading, time, urllib.request, urllib.error
+
+W, H = 800, 480
+BAR = int(H * 0.20)                     # bottom 20 %
+N = 8
+COL = {'empty': (90, 90, 90), 'detected': (240, 140, 0), 'homed': (40, 170, 80),
+       'error': (215, 40, 40), 'error_off': (70, 20, 20), 'busy': (240, 140, 0), 'unknown': (50, 50, 60)}
+BG, FG, DIM, ACC = (12, 14, 18), (235, 235, 235), (150, 150, 160), (60, 110, 200)
+CAL_FILE = 'p3_touch_calibration.cfg'
+CAL_MARK = '# uncalibrated'
+MX, MY = 100, 80                        # target inset from the edges (the panel edges are hard to hit)
+TARGETS = [(MX, MY), (W - 1 - MX, MY), (W - 1 - MX, H - 1 - MY), (MX, H - 1 - MY), (W // 2, H // 2)]
+TARGET_NAMES = ['top left', 'top right', 'bottom right', 'bottom left', 'centre']
+MENU_BTN = (620, 12, 788, 80)
+# menu: scrolling list with a scrollbar
+MENU_ITEMS = [('Touch calibration', 'touch'), ('Path calibration', 'path'), ('Manual move', 'manual'),
+              ('Cutter test', 'cutter'), ('Splice tuning', 'splice'), ('Usage', 'usage'), ('WiFi', 'wifi'),
+              ('Original firmware', 'restore')]
+MENU_BACK = (W - 200, 16, W - 24, 74)
+MENU_Y0, MENU_RH, MENU_ROWS = 90, 92, 4
+MENU_UP = (W - 74, MENU_Y0, W - 24, MENU_Y0 + 60)
+MENU_DOWN = (W - 74, MENU_Y0 + MENU_ROWS * MENU_RH - 68, W - 24, MENU_Y0 + MENU_ROWS * MENU_RH - 8)
+MENU_TRACK = (W - 74, MENU_UP[3] + 8, W - 24, MENU_DOWN[1] - 8)
+# splice tuning (p3_splice SPLICE_TUNE): input A -> input B, the
+# algorithm offsets (0.5 s / 0.5 mm / 0.5 s per unit on the base 5.5 s / 2.0 mm / 4.0 s)
+ST_PARAMS = [('heat', 'Heat', -5, 5, 0.5), ('compression', 'Compression', -4, 10, 0.5),
+             ('cooling', 'Cooling', -8, 10, 0.5), ('length', 'First piece', 150, 400, 10),
+             ('out', 'Push out', 0, 1500, 50)]   # how far the last splice goes past the encoder
+ST_WAIT_KEYS = ('heat', 'compression', 'cooling', 'out')   # editable while a splice waits for the decision
+ST_BASE = {'heat': (5.5, 's'), 'compression': (2.0, 'mm'), 'cooling': (4.0, 's')}
+ST_Y0, ST_RH = 104, 45
+ST_MINUS, ST_PLUS = (196, 252), (414, 470)
+ST_AB = [('A', (24, 170, 380, 250)), ('B', (420, 170, W - 24, 250))]   # wizard step 1
+ST_TUBE = (24, 290, W - 290, 360)          # wizard step 2: confirmation
+ST_NEXT = (W - 260, 290, W - 30, 360)      # Next / Start (steps 1-3)
+ST_PREV = (W - 260, 200, W - 30, 270)      # back one step (steps 2-3)
+ST_START = ST_NEXT
+ST_VALUE_KEYS = ('heat', 'compression', 'cooling', 'length')   # wizard step 3
+# progress list while it runs: (Klipper step, text); a round, then the push out
+ST_ROUND_STEPS = [('home', 'Home cam, blade and both inputs'), ('feed', 'Feed the first filament'),
+                  ('cut', 'Cut'), ('align', 'Cut piece into the splice core'), ('park', 'Park the cut input'),
+                  ('load', 'Load the second input to home_1'), ('heat', 'Heat'), ('delay', 'Delay, fans on'),
+                  ('compress', 'Push in and compress'), ('moves', 'Moves'), ('cool', 'Cool'),
+                  ('inspect', 'Splice 10 cm past the outgoing gear')]
+ST_OUT_STEPS = [('out', 'Fill the buffer, filament end out at the outlet'), ('feed_out', 'Feed further'),
+                ('cut', 'Cut'), ('push', 'Rest to the outgoing gear'), ('park', 'Park the input')]
+ST_FEED_MM = 50                            # grab page: "Feed 50 mm" like the path calibration
+ST_STOP = (570, 308, W - 24, 376)          # = [p3_splice] touch_stop_box: Klipper stops on a press here
+# MCU setup (first installation: the MCU still runs its original firmware). The original firmware reads the touch
+# panel itself and sends presses on the serial line ("2,1003,0,x,y,z" press, "2,1003,2,..." move, "2,1003,1"
+# release; hex screen coordinates); Klipper is held off meanwhile (p3-mcu detect --hold). Every step is one
+# root command (allowed by /etc/sudoers.d/p3-screen); progress comes from /run/p3-mcu.log.
+FW_BTN = (W // 2 - 220, 290, W // 2 + 220, 370)
+FW_PORT = '/dev/ttyAMA0'
+FW_LOG = '/run/p3-mcu.log'
+FW_MCU = '/usr/local/bin/p3-mcu'
+FW_FW = '/usr/local/bin/p3-klipper-fw'
+FW_WAIT = 20.                              # Klipper not ready that long: ask what runs on the MCU
+FW_RECHECK = 600.                          # MCU runs Klipper: ask again after this (or once Klipper was ready)
+FW_KEEP = '/var/lib/p3-mcu/original'       # backups of the original MCU firmware (kept on the CM3)
+RS_BTN = (24, 300, W // 2 - 12, 380)       # original firmware page: Restore / Confirm
+RS_CANCEL = (W // 2 + 12, 300, W - 24, 380)
+# disclaimer on the first setup page: Backup only after it was scrolled to its end
+FW_DISC_BOX = (24, 100, W - 90, 280)       # text area
+FW_DISC_LH = 25                            # line height
+FW_DISC_UP = (W - 74, 100, W - 24, 150)
+FW_DISC_DOWN = (W - 74, 230, W - 24, 280)
+FW_DISC_TRACK = (W - 74, 158, W - 24, 222)
+FW_DISCLAIMER = (
+    "PLEASE READ TO THE END. "
+    "This is unofficial community software. It is not made, supported or endorsed by the maker of this "
+    "device, and it is provided as is, without any warranty, under the GNU GPL v3 (see its sections 15 "
+    "and 16: no warranty, no liability). "
+    "Replacing the firmware of the device's controller is done entirely at your own risk. It may void the "
+    "warranty and may break the terms you accepted for the device or its software. "
+    "A failed or interrupted update can leave the device unusable; recovering it may need special tools. "
+    "The modified device drives a heater, a cutter and motors: wrong settings or software faults can damage "
+    "the device or filament, cause burns, injuries or fire. Never leave it running unattended. "
+    "You are responsible for operating the modified device safely and lawfully. "
+    "The backup made next is a copy of the firmware on your device; how you keep and use it is your own "
+    "responsibility. "
+    "By tapping the button below you confirm that you have read and accept all of the above.")
+FW_STEPS = [('backup', 'Back up the original firmware'), ('usb', 'Copy the backup to a USB stick'),
+            ('flash', 'Update the MCU to Klipper')]
+ST_AGAIN = (570, 104, W - 24, 200)         # decision after a splice
+ST_PUSH = (570, 212, W - 24, 308)
+ST_NEW = (570, 196, W - 24, 296)           # after the push out: back to the settings
+# cutter test (p3_cutter): pulses forward / back, home, cut
+CT_POWER = (0.3, 1.0, 0.1)
+CT_TIME = (20, 300, 20)
+CT_ROWS = [('power', 'Power', 130), ('time', 'Pulse ms', 186)]
+CT_FWD = (24, 250, 390, 318)
+CT_BACK = (410, 250, W - 24, 318)
+CT_HOME = (24, 330, 390, 398)
+CT_CUT = (410, 330, W - 24, 398)
+# path calibration wizard
+PC_STEPS = [('Home the cam', ''), ('Home the input on home_1', 'homing on home_1'),
+            ('Feed to the encoder', 'feeding to the encoder'), ('Fill the buffer', 'filling the buffer'),
+            ('Push out for the encoder runs', 'pushing out'),
+            ('Encoder runs (retracting, buffer empty)', 'encoder runs'),
+            ('Back to the park position', 'returning to park'), ('home_2 from the park position', 'measuring home_2'),
+            ('From home_2 into the buffer', 'feeding into the buffer'),
+            ('Buffer min / max (end fixed)', 'buffer min / max'), ('Park the input', 'parking')]
+PC_START = (W - 260, 290, W - 30, 360)
+PC_CONFIRM = (24, 290, W - 290, 360)
+# manual move page
+MM_BACK = (W - 220, 16, W - 24, 74)
+MM_DRIVES = [('ingoing', 'Ingoing', (24, 92, 214, 150)), ('outgoing', 'Outgoing', (230, 92, 420, 150))]
+MM_SPEED = (436, 92, 600, 150)
+MM_SPEEDS = (2, 5, 10)
+MM_STEPS = (-50, -10, -1, 1, 10, 50)
+MM_STEP_Y = (168, 236)
+MM_OFF = (24, 254, 240, 312)
+# WiFi page and on-screen keyboard (NetworkManager via nmcli; the polkit rule 50-p3-screen-networkmanager.rules
+# lets user pi do this without a login session)
+WIFI_IF = 'wlan0'
+WF_BACK = (W - 200, 16, W - 24, 74)
+WF_ROW0, WF_ROWH, WF_ROWS = 124, 50, 5
+WF_UP = (W - 90, WF_ROW0, W - 24, WF_ROW0 + 2 * WF_ROWH - 8)
+WF_DOWN = (W - 90, WF_ROW0 + 3 * WF_ROWH, W - 24, WF_ROW0 + 5 * WF_ROWH - 8)
+WF_RESCAN = (24, 400, 260, 464)
+WF_DISCONNECT = (280, 400, 540, 464)
+KB_ROWS = {'abc': ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+           'ABC': ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'],
+           'sym': ['!@#$%^&*()', '-_=+[]{};:', "'\"\\|,.<>/?", '`~']}
+KB_TOP, KB_KH, KB_GAP = 132, 52, 6
+KB_SHIFT = (24, 364, 150, 418)
+KB_SYM = (160, 364, 286, 418)
+KB_SPACE = (296, 364, 560, 418)
+KB_BKSP = (570, 364, W - 24, 418)
+KB_SHOW = (W - 160, 72, W - 24, 120)
+KB_CANCEL = (24, 424, 380, 476)
+KB_CONNECT = (420, 424, W - 24, 476)
+
+def nm_split(line):
+    # nmcli -t output: fields separated by ':', a ':' inside a field is escaped as '\:'
+    out, cur, esc = [], '', False
+    for ch in line:
+        if esc:
+            cur += ch; esc = False
+        elif ch == '\\':
+            esc = True
+        elif ch == ':':
+            out.append(cur); cur = ''
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+def parse_wifi_list(text):
+    nets = {}
+    for line in text.splitlines():
+        f = nm_split(line)
+        if len(f) < 4 or not f[1]:
+            continue
+        inuse, ssid, sig, sec = f[0] == '*', f[1], int(f[2] or 0), f[3]
+        old = nets.get(ssid)
+        if old is None or sig > old['signal'] or inuse:
+            nets[ssid] = {'ssid': ssid, 'signal': max(sig, old['signal'] if old else 0),
+                          'secure': bool(sec and sec != '--'), 'active': inuse or (old or {}).get('active', False)}
+    return sorted(nets.values(), key=lambda n: (not n['active'], -n['signal'], n['ssid'].lower()))
+PC_BACK = (W - 260, 20, W - 30, 80)
+PC_APPLY = (40, 300, W // 2 - 20, H - BAR - 16)
+PC_DISCARD = (W // 2 + 20, 300, W - 40, H - BAR - 16)
+PC_FEED = (W - 260, 20, W - 30, 80)
+PC_FEED_MM = 50
+# both drives forward together (the cam still selects the input of the waiting calibration)
+PC_FEED_SCRIPT = ('MANUAL_STEPPER STEPPER=ingoing ENABLE=1\nMANUAL_STEPPER STEPPER=outgoing ENABLE=1\n'
+                  'MANUAL_STEPPER STEPPER=ingoing SET_POSITION=0\nMANUAL_STEPPER STEPPER=outgoing SET_POSITION=0\n'
+                  'MANUAL_STEPPER STEPPER=ingoing MOVE=%d SPEED=10 SYNC=0\n'
+                  'MANUAL_STEPPER STEPPER=outgoing MOVE=%d SPEED=10\n'
+                  'MANUAL_STEPPER STEPPER=ingoing ENABLE=0\nMANUAL_STEPPER STEPPER=outgoing ENABLE=0'
+                  % (PC_FEED_MM, PC_FEED_MM))
+
+def load_font(size, bold=False):
+    from PIL import ImageFont
+    p = '/usr/share/fonts/truetype/dejavu/DejaVuSans%s.ttf' % ('-Bold' if bold else '')
+    return ImageFont.truetype(p, size) if os.path.exists(p) else ImageFont.load_default()
+
+def inside(r, x, y):
+    return r[0] <= x <= r[2] and r[1] <= y <= r[3]
+
+def fit_calibration(points):
+    """points: [(target_x, target_y, a, b)]. Returns (cfg dict, errors px list) or raises ValueError."""
+    def corr(u, v):
+        mu, mv = sum(u) / len(u), sum(v) / len(v)
+        num = sum((a - mu) * (b - mv) for a, b in zip(u, v))
+        den = (sum((a - mu) ** 2 for a in u) * sum((b - mv) ** 2 for b in v)) ** 0.5
+        return num / den if den else 0.0
+    tx = [p[0] for p in points]; ty = [p[1] for p in points]
+    ra = [p[2] for p in points]; rb = [p[3] for p in points]
+    swap = abs(corr(ra, ty)) > abs(corr(ra, tx))
+    rx, ry = (rb, ra) if swap else (ra, rb)           # raw value that follows x, and y
+    def line(t, r, size):
+        mt, mr = sum(t) / len(t), sum(r) / len(r)
+        var = sum((v - mt) ** 2 for v in t)
+        q = sum((a - mt) * (b - mr) for a, b in zip(t, r)) / var
+        p0 = mr - q * mt
+        lo, hi = p0, p0 + q * (size - 1)               # raw at pixel 0 and at the last pixel
+        inv = q < 0
+        if inv: lo, hi = hi, lo
+        if hi - lo < 2000:
+            raise ValueError('raw range too small (%d): touches not detected properly' % (hi - lo))
+        return int(round(lo)), int(round(hi)), inv
+    x_lo, x_hi, inv_x = line(tx, rx, W)
+    y_lo, y_hi, inv_y = line(ty, ry, H)
+    if swap:
+        cfg = {'min_a': y_lo, 'max_a': y_hi, 'min_b': x_lo, 'max_b': x_hi}
+    else:
+        cfg = {'min_a': x_lo, 'max_a': x_hi, 'min_b': y_lo, 'max_b': y_hi}
+    for k in cfg: cfg[k] = max(0, min(65535, cfg[k]))
+    cfg.update(invert_x=inv_x, invert_y=inv_y, swap_xy=swap)
+    errs = []
+    for (x, y, a, b) in points:
+        px, py = scale(cfg, a, b)
+        errs.append(((px - x) ** 2 + (py - y) ** 2) ** 0.5)
+    return cfg, errs
+
+def scale(cfg, a, b):
+    """same mapping as klippy/extras/p3_touch.py"""
+    ra = (min(max(a, cfg['min_a']), cfg['max_a']) - cfg['min_a']) / float(max(1, cfg['max_a'] - cfg['min_a']))
+    rb = (min(max(b, cfg['min_b']), cfg['max_b']) - cfg['min_b']) / float(max(1, cfg['max_b'] - cfg['min_b']))
+    fx, fy = (rb, ra) if cfg['swap_xy'] else (ra, rb)
+    x, y = round(fx * (W - 1)), round(fy * (H - 1))
+    if cfg['invert_x']: x = W - 1 - x
+    if cfg['invert_y']: y = H - 1 - y
+    return x, y
+
+class Moonraker:
+    def __init__(self, url):
+        self.url = url.rstrip('/')
+    def query(self):
+        q = ('p3_inputs&p3_touch&p3_cam&webhooks&filament_encoder%20p3&gcode_button%20home_1'
+             '&gcode_button%20home_2&gcode_button%20buffer_min&gcode_button%20buffer_max&p3_cutter&p3_splice&p3_usage')
+        with urllib.request.urlopen('%s/printer/objects/query?%s' % (self.url, q), timeout=2) as r:
+            return json.load(r)['result']['status']
+    def gcode(self, script, timeout=600):
+        req = urllib.request.Request('%s/printer/gcode/script' % self.url,
+                                     data=json.dumps({'script': script}).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                json.load(r)
+            return None
+        except urllib.error.HTTPError as e:
+            try:
+                return json.load(e)['error']['message']
+            except Exception:
+                return str(e)
+        except Exception as e:
+            return str(e)
+    def read_config(self, name):
+        # text of the file, '' if Moonraker says it does not exist, None if Moonraker cannot be
+        # reached (yet: at boot the screen starts before Moonraker)
+        try:
+            with urllib.request.urlopen('%s/server/files/config/%s' % (self.url, name), timeout=3) as r:
+                return r.read().decode()
+        except urllib.error.HTTPError as e:
+            return '' if e.code == 404 else None
+        except Exception:
+            return None
+    def write_config(self, name, text):
+        bnd = '----p3screen%d' % int(time.time() * 1000)
+        body = ('--%s\r\nContent-Disposition: form-data; name="root"\r\n\r\nconfig\r\n'
+                '--%s\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n'
+                'Content-Type: text/plain\r\n\r\n%s\r\n--%s--\r\n' % (bnd, bnd, name, text, bnd)).encode()
+        req = urllib.request.Request('%s/server/files/upload' % self.url, data=body,
+                                     headers={'Content-Type': 'multipart/form-data; boundary=%s' % bnd})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+    def restart(self):
+        req = urllib.request.Request('%s/printer/restart' % self.url, data=b'{}',
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+
+class Screen:
+    def __init__(self, mr, fb, actions):
+        from PIL import Image, ImageDraw
+        self.Image, self.ImageDraw = Image, ImageDraw
+        self.mr, self.fb, self.actions = mr, fb, actions
+        self.f_big, self.f_mid, self.f_small = load_font(44, True), load_font(26), load_font(20)
+        self.status = {}
+        self.ok = False
+        self.mr_up = False                  # Moonraker answers (even if Klipper does not)
+        self.last_seq = None
+        self.message = ''
+        self.running = None
+        self.flash = False
+        self.pressed = None
+        self.last_frame = None
+        self.page = 'main'
+        self.cal_points = []
+        self.cal_result = None              # (cfg, errs) or error text
+        self.last_touch = None              # (x, y) of the last tap, shown on the calibration page
+        self.pc_stage = 'prepare'           # path calibration: prepare / running / result
+        self.pc_input = None
+        self.pc_message = ''
+        self.pc_extra = 0                   # mm fed with "Feed 50 mm" while waiting (not known to Klipper)
+        self.pc_tube_ok = False             # user confirmed: PTFE tube plugged in, its end out of the extruder
+        self.menu_top = 0                   # first menu row shown
+        self.ct_power = 0.5                 # cutter test
+        self.ct_time = 80
+        self.ct_message = ''
+        self.st = {'heat': 0, 'compression': 3, 'cooling': 0, 'length': 200, 'out': 150}   # until Klipper's defaults are known
+        self.st_done_seen = False           # the 'done' page was left with New: show the settings again
+        self.st_step = 'inputs'             # wizard steps before the start: inputs / prepare / values
+        self.st_finishing = False           # the running stage is the push out
+        # MCU setup: None (nothing to do) / found / backup / backup_done / usb / usb_done / flash / flash_done / error
+        self.fw_stage = None
+        self.fw_info = {}
+        self.fw_msg = ''
+        self.fw_back = None                 # stage to go back to after an error
+        self.fw_busy = False                # a root command runs
+        self.fw_t0 = 0.
+        self.fw_notready = None
+        self.fw_next = 0.
+        self.fw_reader = None
+        self.fw_events = []
+        self.fw_lock = threading.Lock()
+        self.fw_reader_lost = False         # the touch reader lost the MCU's serial line
+        self.rs_stage = None                # original firmware page: None / confirm / running / error
+        self.rs_msg = ''
+        self.rs_t0 = 0.
+        self.fw_disc_top = 0                # first visible disclaimer line
+        self.fw_disc_n = 0                  # number of wrapped lines (set when drawn)
+        self.st_tube_ok = False
+        self.st_inputs = {'A': None, 'B': None}
+        self.st_pick = 'A'
+        self.st_message = ''
+        self.mm_drives = {'ingoing': True, 'outgoing': False}   # manual move: selected drives
+        self.mm_speed = 5
+        self.mm_message = ''
+        self.wf_nets = []                   # WiFi: scan result
+        self.wf_saved = set()               # SSIDs with a saved NetworkManager profile
+        self.wf_state = ''                  # 'connected: SSID (ip)' / 'not connected' / ...
+        self.wf_busy = ''                   # running nmcli action
+        self.wf_message = ''
+        self.wf_top = 0                     # first list row shown
+        self.kb_ssid = None                 # keyboard: network the password is for
+        self.kb_text = ''
+        self.kb_mode = 'abc'
+        self.kb_show = False
+        self.cal_checked = self.mr is None
+        self.check_calibration()
+    def check_calibration(self):
+        # start with the calibration if the file is missing or marked uncalibrated; while
+        # Moonraker does not answer, ask again later (called from the main loop)
+        if self.cal_checked:
+            return
+        cal = self.mr.read_config(CAL_FILE)
+        if cal is None:
+            return
+        self.cal_checked = True
+        if cal == '' or CAL_MARK in cal:
+            self.start_calibration()
+    # actions
+    def run(self, script, label, timeout=600):
+        if self.running:
+            self.message = 'busy: %s' % self.running
+            return
+        self.running = label
+        def worker():
+            err = self.mr.gcode(script, timeout)
+            self.message = ('%s: %s' % (label, err.splitlines()[0])) if err else ('%s: done' % label)
+            self.running = None
+        threading.Thread(target=worker, daemon=True).start()
+    def inputs(self):
+        return (self.status.get('p3_inputs') or {}).get('inputs') or []
+    def busy_input(self):
+        b = (self.status.get('p3_inputs') or {}).get('busy') or 0
+        if not b and self.running:          # command sent, Klipper not yet busy
+            try:
+                b = int(self.running.split()[-1])
+            except ValueError:
+                b = 0
+        return b
+    def start_calibration(self):
+        self.page = 'cal'
+        self.cal_points = []
+        self.cal_result = None
+        self.message = ''
+    def save_calibration(self):
+        cfg, errs = self.cal_result
+        text = ('# Touch calibration written by p3-screen on %s (5 targets, max error %.0f px)\n'
+                '# included by printer.cfg after [p3_touch]; options here override those there\n'
+                '[p3_touch]\nmin_a: %d\nmax_a: %d\nmin_b: %d\nmax_b: %d\n'
+                'invert_x: %s\ninvert_y: %s\nswap_xy: %s\n' % (
+                    time.strftime('%Y-%m-%d %H:%M'), max(errs), cfg['min_a'], cfg['max_a'], cfg['min_b'],
+                    cfg['max_b'], cfg['invert_x'], cfg['invert_y'], cfg['swap_xy']))
+        try:
+            self.mr.write_config(CAL_FILE, text)
+            self.mr.restart()
+            self.message = 'calibration saved, Klipper restarts'
+        except Exception as e:
+            self.message = 'saving failed: %s' % e
+        self.page = 'main'
+    # manual move
+    def mm_step_rects(self):
+        n = len(MM_STEPS); gap = 12; w = (W - 48 - gap * (n - 1)) // n
+        return [(24 + k * (w + gap), MM_STEP_Y[0], 24 + k * (w + gap) + w, MM_STEP_Y[1]) for k in range(n)]
+    def mm_locked(self):
+        if self.busy_input() and not (self.running or '').startswith('manual'):
+            return 'input %d is running' % self.busy_input()
+        if (self.pc_result() or {}).get('state') == 'wait':
+            return 'a path calibration is waiting: finish or abort it first'
+        sp = self.status.get('p3_splice') or {}
+        if sp.get('running') or sp.get('state') in ('wait', 'grab'):
+            return 'splice tuning is %s: finish it first' % ('running' if sp.get('running') else 'waiting')
+        return ''
+    def mm_motors_off(self):
+        self.run('MANUAL_STEPPER STEPPER=ingoing ENABLE=0\nMANUAL_STEPPER STEPPER=outgoing ENABLE=0',
+                 'manual: motors off')
+    def touch_manual(self, kind, x, y):
+        if kind == 'press':
+            self.pressed = self.bar_index(x) if y >= H - BAR else None
+            return
+        if kind == 'release':
+            self.pressed = None
+            return
+        if kind != 'tap':
+            return
+        if inside(MM_BACK, x, y):
+            if not self.mm_locked() and self.actions:
+                self.mm_motors_off()
+            self.page = 'main'
+            return
+        for key, label, r in MM_DRIVES:
+            if inside(r, x, y):
+                self.mm_drives[key] = not self.mm_drives[key]
+                return
+        if inside(MM_SPEED, x, y):
+            self.mm_speed = MM_SPEEDS[(MM_SPEEDS.index(self.mm_speed) + 1) % len(MM_SPEEDS)]
+            return
+        lock = self.mm_locked()
+        acts = []
+        if inside(MM_OFF, x, y):
+            acts = ['off']
+        elif y >= H - BAR:
+            acts = [('cam', self.bar_index(x) + 1)]
+        else:
+            for k, r in enumerate(self.mm_step_rects()):
+                if inside(r, x, y):
+                    acts = [('move', MM_STEPS[k])]
+        if not acts:
+            return
+        if lock:
+            self.mm_message = lock
+            return
+        if not self.actions:
+            self.mm_message = 'input actions are off (P3_SCREEN_ACTIONS=1)'
+            return
+        if self.running:
+            self.mm_message = 'busy: %s' % self.running
+            return
+        self.mm_message = ''
+        a = acts[0]
+        if a == 'off':
+            self.mm_motors_off()
+        elif a[0] == 'cam':
+            cam = self.status.get('p3_cam') or {}
+            script = ('' if cam.get('homed') else 'CAM_HOME\n') + 'CAM_SELECT DRIVE=%d' % a[1]
+            self.run(script, 'manual: cam to input %d' % a[1])
+        else:
+            sel = [k for k, label, r in MM_DRIVES if self.mm_drives[k]]
+            if not sel:
+                self.mm_message = 'select a drive first'
+                return
+            lines = []
+            for k in sel:
+                lines += ['MANUAL_STEPPER STEPPER=%s ENABLE=1' % k, 'MANUAL_STEPPER STEPPER=%s SET_POSITION=0' % k]
+            for n, k in enumerate(sel):         # SYNC=0 on all but the last: they start together
+                lines.append('MANUAL_STEPPER STEPPER=%s MOVE=%d SPEED=%d%s' % (
+                    k, a[1], self.mm_speed, ' SYNC=0' if n < len(sel) - 1 else ''))
+            self.run('\n'.join(lines), 'manual: %+d mm' % a[1])
+    def draw_manual(self, d):
+        d.text((24, 16), 'Manual move', font=self.f_big, fill=FG)
+        self.button(d, MM_BACK, 'Back', (70, 70, 80))
+        for key, label, r in MM_DRIVES:
+            on = self.mm_drives[key]
+            self.button(d, r, label, (40, 140, 70) if on else (60, 60, 66))
+        self.button(d, MM_SPEED, '%d mm/s' % self.mm_speed, (70, 70, 80))
+        sel = [label for key, label, r in MM_DRIVES if self.mm_drives[key]]
+        d.text((616, 96), 'moves:', font=self.f_small, fill=DIM)
+        d.text((616, 120), 'both (sync)' if len(sel) == 2 else (sel[0] if sel else 'none'),
+               font=self.f_small, fill=FG)
+        busy = bool(self.running) or bool(self.mm_locked())
+        for k, r in enumerate(self.mm_step_rects()):
+            self.button(d, r, '%+d' % MM_STEPS[k], (60, 60, 66) if busy or not sel else ACC)
+        self.button(d, MM_OFF, 'Motors off', (110, 60, 50))
+        enc = (self.status.get('filament_encoder p3') or {}).get('position')
+        if enc is not None:
+            d.text((262, 256), 'encoder', font=self.f_small, fill=DIM)
+            d.text((360, 250), '%.1f mm' % enc, font=self.f_mid, fill=FG)
+        x = 262
+        for name, key in (('home_1', 'home_1'), ('home_2', 'home_2'), ('min', 'buffer_min'), ('max', 'buffer_max')):
+            st = (self.status.get('gcode_button ' + key) or {}).get('state')
+            on = st == 'PRESSED'
+            col = (250, 200, 50) if on else (70, 70, 80)
+            d.ellipse((x, 292, x + 18, 310), fill=col)
+            d.text((x + 24, 288), name, font=self.f_small, fill=FG if on else DIM)
+            x += 24 + d.textlength(name, font=self.f_small) + 16
+        cam = self.status.get('p3_cam') or {}
+        msg = self.mm_message or (self.running + ' ...' if self.running else '') or (
+            'cam at input %d - tap an input to turn the cam to it' % cam['drive'] if cam.get('homed')
+            else 'cam not homed - tap an input to home it and turn to that input')
+        d.text((24, 342), msg[:66], font=self.f_small,
+               fill=(240, 110, 110) if self.mm_message else (240, 180, 60) if self.running else DIM)
+        self.draw_bar(d, (cam.get('drive') or 0) - 1 if cam.get('homed') else None)
+    # WiFi
+    def sh(self, args, stdin=None, timeout=40):
+        # run a command, returns (returncode, stdout + stderr); replaced in the offline tests
+        try:
+            p = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout)
+            return p.returncode, (p.stdout + p.stderr).strip()
+        except Exception as e:
+            return 1, str(e)
+    def wifi_bg(self, label, func):
+        if self.wf_busy:
+            return
+        self.wf_busy = label
+        def worker():
+            try:
+                func()
+            finally:
+                self.wf_busy = ''
+        threading.Thread(target=worker, daemon=True).start()
+    def wifi_refresh(self, rescan=True):
+        rc, out = self.sh(['nmcli', '-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY', 'device', 'wifi', 'list',
+                           'ifname', WIFI_IF, '--rescan', 'yes' if rescan else 'no'])
+        self.wf_nets = parse_wifi_list(out) if rc == 0 else []
+        if rc != 0:
+            self.wf_message = 'scan failed: ' + ((out.splitlines() or [''])[-1])
+        rc, out = self.sh(['nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show'])
+        saved = set()
+        for l in (out.splitlines() if rc == 0 else []):
+            f = nm_split(l)
+            if len(f) > 1 and f[1] == '802-11-wireless':
+                saved.add(f[0])
+        self.wf_saved = saved
+        rc, out = self.sh(['nmcli', '-t', '-f', 'GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS', 'device',
+                           'show', WIFI_IF])
+        info = {}
+        for l in out.splitlines():
+            f = nm_split(l)
+            if len(f) >= 2:
+                info.setdefault(f[0].split('[')[0], f[1])
+        state = info.get('GENERAL.STATE', '')
+        if rc != 0:
+            self.wf_state = 'no WiFi adapter (%s)' % WIFI_IF
+        elif state.startswith('100'):
+            self.wf_state = 'connected: %s  (%s)' % (info.get('GENERAL.CONNECTION', '?'),
+                                                    info.get('IP4.ADDRESS', '?').split('/')[0])
+        else:
+            self.wf_state = 'not connected'
+    def start_wifi(self):
+        self.page = 'wifi'
+        self.wf_message = ''
+        self.wf_top = 0
+        self.wifi_bg('scanning', self.wifi_refresh)
+    def wifi_connect(self, ssid, password=None):
+        def job():
+            if password is not None:
+                # the password goes in on stdin (--ask), never on the command line
+                rc, out = self.sh(['nmcli', '--ask', 'device', 'wifi', 'connect', ssid, 'ifname', WIFI_IF],
+                                  stdin=password + '\n', timeout=60)
+            elif ssid in self.wf_saved:
+                rc, out = self.sh(['nmcli', 'connection', 'up', 'id', ssid], timeout=60)
+            else:
+                rc, out = self.sh(['nmcli', 'device', 'wifi', 'connect', ssid, 'ifname', WIFI_IF], timeout=60)
+            last = (out.splitlines() or [''])[-1]
+            self.wf_message = ('connected to %s' % ssid) if rc == 0 else ('%s: %s' % (ssid, last or 'failed'))
+            self.wifi_refresh(rescan=False)
+        self.wifi_bg('connecting to %s' % ssid, job)
+    def touch_wifi(self, kind, x, y):
+        if kind != 'tap':
+            return
+        if inside(WF_BACK, x, y):
+            self.page = 'menu'
+            return
+        if self.wf_busy:
+            return
+        if inside(WF_RESCAN, x, y):
+            self.wf_message = ''
+            self.wifi_bg('scanning', self.wifi_refresh)
+            return
+        if inside(WF_DISCONNECT, x, y):
+            def job():
+                rc, out = self.sh(['nmcli', 'device', 'disconnect', WIFI_IF])
+                self.wf_message = 'disconnected' if rc == 0 else (out.splitlines() or ['failed'])[-1]
+                self.wifi_refresh(rescan=False)
+            self.wifi_bg('disconnecting', job)
+            return
+        if len(self.wf_nets) > WF_ROWS and inside(WF_UP, x, y):
+            self.wf_top = max(0, self.wf_top - WF_ROWS)
+            return
+        if len(self.wf_nets) > WF_ROWS and inside(WF_DOWN, x, y):
+            self.wf_top = min(max(0, len(self.wf_nets) - WF_ROWS), self.wf_top + WF_ROWS)
+            return
+        row = (y - WF_ROW0) // WF_ROWH
+        if y >= WF_ROW0 and 0 <= row < WF_ROWS and x < W - 110:
+            k = self.wf_top + row
+            if k >= len(self.wf_nets):
+                return
+            n = self.wf_nets[k]
+            if n['active']:
+                self.wf_message = 'already connected to %s' % n['ssid']
+            elif n['ssid'] in self.wf_saved or not n['secure']:
+                self.wifi_connect(n['ssid'])
+            else:
+                self.kb_ssid, self.kb_text, self.kb_mode, self.kb_show = n['ssid'], '', 'abc', False
+                self.page = 'kbd'
+    def kb_keys(self):
+        # [(rect, char)] of the character rows of the current layout
+        keys = []
+        kw = (W - 48 - 9 * KB_GAP) // 10
+        for r, row in enumerate(KB_ROWS[self.kb_mode]):
+            x0 = 24 + (10 - len(row)) * (kw + KB_GAP) // 2
+            y0 = KB_TOP + r * (KB_KH + KB_GAP)
+            for c, ch in enumerate(row):
+                x = x0 + c * (kw + KB_GAP)
+                keys.append(((x, y0, x + kw, y0 + KB_KH), ch))
+        return keys
+    def touch_kbd(self, kind, x, y):
+        if kind != 'tap':
+            return
+        for r, ch in self.kb_keys():
+            if inside(r, x, y):
+                self.kb_text += ch
+                if self.kb_mode == 'ABC':
+                    self.kb_mode = 'abc'            # shift applies to one character
+                return
+        if inside(KB_SHIFT, x, y):
+            self.kb_mode = 'abc' if self.kb_mode == 'ABC' else 'ABC'
+        elif inside(KB_SYM, x, y):
+            self.kb_mode = 'abc' if self.kb_mode == 'sym' else 'sym'
+        elif inside(KB_SPACE, x, y):
+            self.kb_text += ' '
+        elif inside(KB_BKSP, x, y):
+            self.kb_text = self.kb_text[:-1]
+        elif inside(KB_SHOW, x, y):
+            self.kb_show = not self.kb_show
+        elif inside(KB_CANCEL, x, y):
+            self.kb_text = ''
+            self.page = 'wifi'
+        elif inside(KB_CONNECT, x, y) and len(self.kb_text) >= 8:
+            pw, self.kb_text = self.kb_text, ''
+            self.page = 'wifi'
+            self.wifi_connect(self.kb_ssid, pw)
+    def draw_wifi(self, d):
+        d.text((24, 16), 'WiFi', font=self.f_big, fill=FG)
+        self.button(d, WF_BACK, 'Back', (70, 70, 80))
+        d.text((24, 80), self.wf_state or '...', font=self.f_mid,
+               fill=(120, 220, 120) if self.wf_state.startswith('connected') else DIM)
+        shown = self.wf_nets[self.wf_top:self.wf_top + WF_ROWS]
+        for k, n in enumerate(shown):
+            y0 = WF_ROW0 + k * WF_ROWH
+            d.rounded_rectangle((24, y0, W - 110, y0 + WF_ROWH - 8), radius=10,
+                                fill=(40, 90, 60) if n['active'] else (40, 42, 50))
+            bars = 1 + min(3, n['signal'] // 25)
+            for b in range(4):
+                bx, bh = 40 + b * 10, 8 + b * 7
+                d.rectangle((bx, y0 + 34 - bh, bx + 6, y0 + 34), fill=FG if b < bars else (80, 80, 90))
+            name = n['ssid'] if len(n['ssid']) <= 28 else n['ssid'][:27] + '...'
+            d.text((96, y0 + 8), name, font=self.f_mid, fill=FG)
+            tag = 'connected' if n['active'] else ('saved' if n['ssid'] in self.wf_saved else
+                                                   ('secured' if n['secure'] else 'open'))
+            tw = d.textlength(tag, font=self.f_small)
+            d.text((W - 126 - tw, y0 + 12), tag, font=self.f_small, fill=DIM)
+        if not shown:
+            d.text((24, WF_ROW0 + 10), 'scanning ...' if self.wf_busy else 'no networks found',
+                   font=self.f_mid, fill=DIM)
+        if len(self.wf_nets) > WF_ROWS:
+            self.button(d, WF_UP, '^', (70, 70, 80) if self.wf_top > 0 else (45, 45, 52))
+            self.button(d, WF_DOWN, 'v', (70, 70, 80) if self.wf_top + WF_ROWS < len(self.wf_nets)
+                        else (45, 45, 52))
+        busy = bool(self.wf_busy)
+        self.button(d, WF_RESCAN, 'Rescan', (60, 60, 66) if busy else ACC)
+        self.button(d, WF_DISCONNECT, 'Disconnect', (60, 60, 66) if busy else (110, 60, 50))
+        msg = (self.wf_busy + ' ...') if busy else self.wf_message
+        d.text((556, 408), msg[:22], font=self.f_small, fill=(240, 180, 60) if busy else DIM)
+        if len(msg) > 22:
+            d.text((556, 432), msg[22:44], font=self.f_small, fill=DIM)
+    def draw_kbd(self, d):
+        ssid = self.kb_ssid or ''
+        d.text((24, 22), 'Password for %s' % (ssid if len(ssid) <= 26 else ssid[:25] + '...'),
+               font=self.f_mid, fill=FG)
+        d.rounded_rectangle((24, 72, W - 176, 120), radius=8, fill=(30, 32, 38), outline=(90, 90, 100), width=2)
+        txt = self.kb_text if self.kb_show else '*' * len(self.kb_text)
+        while txt and d.textlength(txt + '_', font=self.f_mid) > W - 216:
+            txt = txt[1:]
+        d.text((36, 82), txt + '_', font=self.f_mid, fill=FG)
+        self.button(d, KB_SHOW, 'Hide' if self.kb_show else 'Show', (70, 70, 80))
+        for r, ch in self.kb_keys():
+            d.rounded_rectangle(r, radius=8, fill=(55, 58, 68))
+            tw = d.textlength(ch, font=self.f_mid)
+            d.text(((r[0] + r[2] - tw) / 2, r[1] + 11), ch, font=self.f_mid, fill=FG)
+        self.button(d, KB_SHIFT, 'Shift', (40, 140, 70) if self.kb_mode == 'ABC' else (70, 70, 80))
+        self.button(d, KB_SYM, 'abc' if self.kb_mode == 'sym' else '#+=', (70, 70, 80))
+        self.button(d, KB_SPACE, 'space', (55, 58, 68))
+        self.button(d, KB_BKSP, 'delete', (70, 70, 80))
+        self.button(d, KB_CANCEL, 'Cancel', (70, 70, 80))
+        ok = len(self.kb_text) >= 8
+        self.button(d, KB_CONNECT, 'Connect' if ok else 'Connect (min. 8)', (40, 140, 70) if ok else (60, 60, 66))
+    # path calibration wizard
+    def start_path_cal(self):
+        self.page = 'pcal'
+        self.pc_stage = 'prepare'
+        self.pc_message = ''
+        self.pc_tube_ok = False
+        ins = self.inputs()
+        det = [i for i, inp in enumerate(ins[:self.n_inputs()]) if inp.get('state') in ('detected', 'homed')]
+        self.pc_input = det[0] if len(det) == 1 else None
+        res = self.pc_result()
+        if res.get('state') == 'wait':         # a calibration waits for the user (screen restarted)
+            self.pc_stage = 'result'
+            self.pc_input = res.get('input', 1) - 1
+        else:
+            self.pc_extra = 0
+    def pc_result(self):
+        return (self.status.get('p3_inputs') or {}).get('path_cal') or {}
+    def touch_path_cal(self, kind, x, y):
+        if kind == 'press':
+            self.pressed = self.bar_index(x) if y >= H - BAR else None
+            return
+        if kind == 'release':
+            self.pressed = None
+            return
+        if kind != 'tap':
+            return
+        if self.pc_stage == 'prepare':
+            if inside(PC_BACK, x, y):
+                self.page = 'menu'
+            elif y >= H - BAR:
+                i = self.bar_index(x)
+                ins = self.inputs()
+                if i < len(ins) and ins[i].get('state') in ('detected', 'homed'):
+                    self.pc_input = i
+                else:
+                    self.pc_message = 'input %d has no filament' % (i + 1,)
+            elif inside(PC_CONFIRM, x, y):
+                self.pc_tube_ok = not self.pc_tube_ok
+                self.pc_message = ''
+            elif inside(PC_START, x, y) and self.pc_input is not None:
+                if not self.pc_tube_ok:
+                    self.pc_message = 'first plug in the PTFE tube and free its end (tap the box)'
+                    return
+                if not self.actions:
+                    self.pc_message = 'input actions are off (P3_SCREEN_ACTIONS=1)'
+                    return
+                self.message = ''
+                self.pc_stage = 'running'
+                self.run('PATH_CALIBRATE INPUT=%d' % (self.pc_input + 1),
+                         'path calibration input %d' % (self.pc_input + 1))
+        elif self.pc_stage == 'result':
+            res = self.pc_result()
+            if res.get('state') == 'wait':
+                if res.get('stage') == 'fix' and inside(PC_FEED, x, y):
+                    if self.running:
+                        return
+                    self.pc_extra += PC_FEED_MM
+                    self.run(PC_FEED_SCRIPT, 'feeding %d mm' % (PC_FEED_MM,))
+                    return
+                if inside(PC_APPLY, x, y):
+                    self.pc_stage = 'running'
+                    self.run('PATH_CALIBRATE_CONTINUE', 'path calibration input %d' % (res.get('input', 1),))
+                elif inside(PC_DISCARD, x, y):
+                    self.run('PATH_CALIBRATE_ABORT', 'aborting the path calibration')
+                    self.page = 'main'
+                return
+            if inside(PC_APPLY, x, y) and res.get('state') == 'done' and not res.get('applied'):
+                self.run('PATH_CALIBRATE_APPLY\nSAVE_CONFIG', 'saving the path calibration')
+                self.page = 'main'
+            elif inside(PC_DISCARD, x, y) or inside(PC_BACK, x, y):
+                self.page = 'main'
+        # running: the input's button in the bar stops it (handled by Klipper)
+    # touch
+    def handle_touch(self, ev):
+        x, y = ev['x'], ev['y']
+        kind = ev['type']
+        if self.page == 'fw':
+            self.touch_fw(kind, x, y)
+            return
+        if self.page == 'cal':
+            if kind != 'tap' and kind != 'long':
+                return
+            self.last_touch = (x, y)
+            if self.cal_result is None and 'a' not in ev:
+                self.cal_result = 'touch events without raw values: restart the Klipper service'
+                return
+            if self.cal_result is None and len(self.cal_points) < len(TARGETS):
+                tx, ty = TARGETS[len(self.cal_points)]
+                self.cal_points.append((tx, ty, ev.get('a', 0), ev.get('b', 0)))
+                if len(self.cal_points) == len(TARGETS):
+                    try:
+                        self.cal_result = fit_calibration(self.cal_points)
+                    except Exception as e:
+                        self.cal_result = str(e)
+                return
+            # result shown: large buttons, so they work even with a poor old calibration
+            if isinstance(self.cal_result, tuple) and x < W // 2 and y > H // 2:
+                self.save_calibration()
+            elif x >= W // 2 and y > H // 2:
+                self.start_calibration()
+            elif y < 80 and x > W - 220:
+                self.page = 'main'
+            return
+        if self.page == 'menu':
+            if kind != 'tap':
+                return
+            self.touch_menu(x, y)
+            return
+        if self.page == 'splice':
+            self.touch_splice(kind, x, y)
+            return
+        if self.page == 'cutter':
+            self.touch_cutter(kind, x, y)
+            return
+        if self.page == 'usage':
+            self.touch_usage(kind, x, y)
+            return
+        if self.page == 'restore':
+            self.touch_restore(kind, x, y)
+            return
+        if self.page == 'wifi':
+            self.touch_wifi(kind, x, y)
+            return
+        if self.page == 'kbd':
+            self.touch_kbd(kind, x, y)
+            return
+        if self.page == 'pcal':
+            self.touch_path_cal(kind, x, y)
+            return
+        if self.page == 'manual':
+            self.touch_manual(kind, x, y)
+            return
+        # main page
+        if kind == 'press':
+            self.pressed = self.bar_index(x) if y >= H - BAR else None
+            return
+        if kind == 'release':
+            self.pressed = None
+            return
+        if kind == 'tap' and inside(MENU_BTN, x, y):
+            self.page = 'menu'
+            return
+        if y < H - BAR:
+            return
+        i = self.bar_index(x)
+        ins = self.inputs()
+        st = ins[i]['state'] if i < len(ins) else 'unknown'
+        busy = self.busy_input()
+        if busy:                            # one input at a time; its own button stops it (in Klipper)
+            if busy != i + 1 and kind == 'tap':
+                self.message = 'input %d is running: press it to stop' % busy
+            return
+        act = None
+        if kind == 'tap' and st in ('detected', 'error'):
+            act = ('INPUT_HOME INPUT=%d' % (i + 1), 'homing input %d' % (i + 1))
+        elif kind == 'long' and st in ('detected', 'homed', 'error'):
+            act = ('INPUT_UNLOAD INPUT=%d' % (i + 1), 'unloading input %d' % (i + 1))
+        if act and self.actions:
+            self.run(*act)
+        elif act:
+            self.message = '%s (input actions are off)' % act[1]
+    def poll(self):
+        try:
+            self.status = self.mr.query()
+            self.ok = self.mr_up = True
+        except Exception as e:
+            # Moonraker answering with an HTTP error (503: Klipper stopped / not connected) is up
+            self.ok, self.mr_up = False, isinstance(e, urllib.error.HTTPError)
+            self.status = {}
+            return
+        t = self.status.get('p3_touch') or {}
+        seq = t.get('seq', 0)
+        if self.last_seq is None or seq < self.last_seq:
+            self.last_seq = seq             # start or Klipper restart: do not replay old events
+        for ev in t.get('events', []):
+            if ev['seq'] > self.last_seq:
+                self.handle_touch(ev)
+        self.last_seq = max(self.last_seq, seq)
+    # drawing
+    def target(self, d, x, y, active):
+        col = (230, 40, 40) if active else (90, 90, 100)
+        r = 22 if active else 14
+        d.ellipse((x - r, y - r, x + r, y + r), outline=col, width=3)
+        d.line((x - r - 10, y, x + r + 10, y), fill=col, width=2)
+        d.line((x, y - r - 10, x, y + r + 10), fill=col, width=2)
+    def button(self, d, r, label, col=ACC):
+        d.rounded_rectangle(r, radius=12, fill=col)
+        tw = d.textlength(label, font=self.f_mid)
+        d.text(((r[0] + r[2] - tw) / 2, (r[1] + r[3]) / 2 - 15), label, font=self.f_mid, fill=(255, 255, 255))
+    def draw_cal(self, d):
+        n = len(self.cal_points)
+        for i, (x, y) in enumerate(TARGETS):
+            self.target(d, x, y, i == n and self.cal_result is None)
+        for (x, y, a, b) in self.cal_points:
+            d.ellipse((x - 5, y - 5, x + 5, y + 5), fill=(40, 170, 80))
+        if self.last_touch:
+            x, y = self.last_touch
+            d.ellipse((x - 6, y - 6, x + 6, y + 6), outline=(240, 200, 40), width=3)
+        if self.cal_result is None:
+            d.text((180, 120), 'Touch calibration', font=self.f_big, fill=FG)
+            d.text((180, 172), 'Tap the red target: %s (%d/%d)' % (TARGET_NAMES[n], n + 1, len(TARGETS)),
+                   font=self.f_mid, fill=FG)
+            d.text((180, 290), 'yellow ring = where the last tap was registered', font=self.f_small, fill=DIM)
+            return
+        if isinstance(self.cal_result, str):
+            d.text((120, 130), 'Calibration failed:', font=self.f_mid, fill=(240, 110, 110))
+            d.text((120, 170), self.cal_result[:60], font=self.f_small, fill=FG)
+        else:
+            cfg, errs = self.cal_result
+            d.text((120, 100), 'Calibration result', font=self.f_mid, fill=FG)
+            d.text((120, 140), 'a %d..%d  b %d..%d  inv x %s  inv y %s  swap %s' % (
+                cfg['min_a'], cfg['max_a'], cfg['min_b'], cfg['max_b'], cfg['invert_x'], cfg['invert_y'],
+                cfg['swap_xy']), font=self.f_small, fill=FG)
+            d.text((120, 172), 'error per target: ' + '  '.join('%.0f' % e for e in errs) + ' px',
+                   font=self.f_small, fill=(120, 220, 120) if max(errs) < 25 else (240, 180, 60))
+            self.button(d, (40, 300, W // 2 - 20, H - 40), 'Save', (40, 140, 70))
+        self.button(d, (W // 2 + 20, 300, W - 40, H - 40), 'Retry')
+        d.text((W - 210, 20), 'tap here: back', font=self.f_small, fill=DIM)
+    def menu_scroll(self, delta):
+        self.menu_top = max(0, min(max(0, len(MENU_ITEMS) - MENU_ROWS), self.menu_top + delta))
+    def menu_thumb(self):
+        n = len(MENU_ITEMS); t0, t1 = MENU_TRACK[1], MENU_TRACK[3]
+        if n <= MENU_ROWS:
+            return t0, t1
+        h = max(30, (t1 - t0) * MENU_ROWS // n)
+        y = t0 + (t1 - t0 - h) * self.menu_top // (n - MENU_ROWS)
+        return y, y + h
+    def touch_menu(self, x, y):
+        if inside(MENU_BACK, x, y):
+            self.page = 'main'
+            return
+        if inside(MENU_UP, x, y):
+            self.menu_scroll(-1); return
+        if inside(MENU_DOWN, x, y):
+            self.menu_scroll(1); return
+        if inside(MENU_TRACK, x, y):
+            ty0, ty1 = self.menu_thumb()
+            self.menu_scroll(-MENU_ROWS if y < ty0 else MENU_ROWS if y > ty1 else 0)
+            return
+        row = (y - MENU_Y0) // MENU_RH
+        if y < MENU_Y0 or not 0 <= row < MENU_ROWS or x > W - 90:
+            return
+        k = self.menu_top + row
+        if k >= len(MENU_ITEMS):
+            return
+        key = MENU_ITEMS[k][1]
+        if key == 'touch':
+            self.start_calibration()
+        elif key == 'path':
+            self.start_path_cal()
+        elif key == 'manual':
+            self.page = 'manual'
+            self.mm_message = ''
+        elif key == 'splice':
+            self.page = 'splice'
+            self.st_message = ''
+            self.st_step = 'inputs'
+            self.st_done_seen = True
+            for k, v in ((self.status.get('p3_splice') or {}).get('defaults') or {}).items():
+                if k in self.st:            # [p3_splice] default_* (e.g. compression +3)
+                    self.st[k] = v
+        elif key == 'usage':
+            self.page = 'usage'
+        elif key == 'restore':
+            self.page = 'restore'
+            self.rs_stage, self.rs_msg = None, ''
+        elif key == 'cutter':
+            self.page = 'cutter'
+            self.ct_message = ''
+        elif key == 'wifi':
+            self.start_wifi()
+    def draw_menu(self, d):
+        d.text((24, 16), 'Menu', font=self.f_big, fill=FG)
+        self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        for r in range(MENU_ROWS):
+            k = self.menu_top + r
+            if k >= len(MENU_ITEMS):
+                break
+            y0 = MENU_Y0 + r * MENU_RH
+            self.button(d, (24, y0, W - 90, y0 + MENU_RH - 12), MENU_ITEMS[k][0])
+        n = len(MENU_ITEMS)
+        can_up, can_down = self.menu_top > 0, self.menu_top + MENU_ROWS < n
+        self.button(d, MENU_UP, '^', (70, 70, 80) if can_up else (40, 40, 46))
+        self.button(d, MENU_DOWN, 'v', (70, 70, 80) if can_down else (40, 40, 46))
+        d.rounded_rectangle(MENU_TRACK, radius=10, fill=(32, 34, 40))
+        ty0, ty1 = self.menu_thumb()
+        d.rounded_rectangle((MENU_TRACK[0] + 8, ty0 + 4, MENU_TRACK[2] - 8, ty1 - 4), radius=8,
+                            fill=(150, 150, 160) if n > MENU_ROWS else (60, 60, 66))
+    # cutter test: the p3_cutter commands with their limits (pulse <= 300 ms, 2 s motor time per command)
+    def touch_cutter(self, kind, x, y):
+        if kind != 'tap':
+            return
+        if inside(MENU_BACK, x, y):
+            self.page = 'menu'
+            return
+        for key, label, y0 in CT_ROWS:
+            if y0 <= y < y0 + 46 and x < W - 24:
+                lo, hi, step = CT_POWER if key == 'power' else CT_TIME
+                v = self.ct_power if key == 'power' else self.ct_time
+                if 330 <= x < 400:
+                    v = max(lo, v - step)
+                elif 520 <= x < 590:
+                    v = min(hi, v + step)
+                else:
+                    return
+                if key == 'power':
+                    self.ct_power = round(v, 2)
+                else:
+                    self.ct_time = int(v)
+                return
+        cmd = None
+        if inside(CT_FWD, x, y):
+            cmd = ('CUTTER_PULSE DIR=FWD POWER=%.2f TIME=%d' % (self.ct_power, self.ct_time), 'cutter pulse forward')
+        elif inside(CT_BACK, x, y):
+            cmd = ('CUTTER_PULSE DIR=BACK POWER=%.2f TIME=%d' % (self.ct_power, self.ct_time), 'cutter pulse back')
+        elif inside(CT_HOME, x, y):
+            cmd = ('CUTTER_HOME POWER=%.2f' % (self.ct_power,), 'cutter homing')
+        elif inside(CT_CUT, x, y):
+            if not (self.status.get('p3_cutter') or {}).get('homed'):
+                self.ct_message = 'home the cutter first'
+                return
+            cmd = ('CUTTER_CUT POWER=%.2f' % (self.ct_power,), 'cutter cut')
+        if not cmd:
+            return
+        if not self.actions:
+            self.ct_message = 'input actions are off (P3_SCREEN_ACTIONS=1)'
+            return
+        if self.running or self.busy_input():
+            self.ct_message = 'busy: %s' % (self.running or 'input %d' % self.busy_input())
+            return
+        if self.mm_locked():
+            self.ct_message = self.mm_locked()
+            return
+        self.ct_message = ''
+        self.run(*cmd)
+    def draw_cutter(self, d):
+        d.text((24, 16), 'Cutter test', font=self.f_big, fill=FG)
+        self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        c = self.status.get('p3_cutter') or {}
+        home = c.get('home')
+        d.text((24, 84), 'home switch:', font=self.f_small, fill=DIM)
+        d.text((176, 78), 'in window' if home == 'PRESSED' else ('released' if home else '?'), font=self.f_mid,
+               fill=(250, 200, 50) if home == 'PRESSED' else FG)
+        d.text((400, 84), 'homed' if c.get('homed') else 'not homed', font=self.f_mid,
+               fill=(120, 220, 120) if c.get('homed') else DIM)
+        for key, label, y0 in CT_ROWS:
+            d.text((24, y0 + 10), label, font=self.f_small, fill=FG)
+            lo, hi, step = CT_POWER if key == 'power' else CT_TIME
+            v = self.ct_power if key == 'power' else self.ct_time
+            self.button(d, (330, y0, 400, y0 + 46), '-', (70, 70, 80) if v > lo else (40, 40, 46))
+            t = ('%d %%' % round(v * 100)) if key == 'power' else ('%d' % v)
+            tw = d.textlength(t, font=self.f_mid)
+            d.text((460 - tw / 2, y0 + 6), t, font=self.f_mid, fill=FG)
+            self.button(d, (520, y0, 590, y0 + 46), '+', (70, 70, 80) if v < hi else (40, 40, 46))
+        d.text((612, 140), 'keep hands', font=self.f_small, fill=(240, 180, 60))
+        d.text((612, 164), 'off the cutter,', font=self.f_small, fill=(240, 180, 60))
+        d.text((612, 188), 'no filament', font=self.f_small, fill=(240, 180, 60))
+        d.text((612, 212), 'at the blade', font=self.f_small, fill=(240, 180, 60))
+        busy = bool(self.running)
+        col = (60, 60, 66) if busy else ACC
+        self.button(d, CT_FWD, 'Pulse forward', col)
+        self.button(d, CT_BACK, 'Pulse back', col)
+        self.button(d, CT_HOME, 'Home', col)
+        self.button(d, CT_CUT, 'Cut', (60, 60, 66) if busy or not c.get('homed') else (150, 60, 50))
+        msg = self.ct_message or (self.running + ' ...' if self.running else '') or c.get('last') or self.message
+        d.text((24, 414), (msg or '')[:66], font=self.f_small,
+               fill=(240, 110, 110) if self.ct_message else (240, 180, 60) if self.running else FG)
+        if msg and len(msg) > 66:
+            d.text((24, 440), msg[66:132], font=self.f_small, fill=FG)
+    # splice tuning: settings, Start, STOP (the STOP press is handled in Klipper)
+    def splice_status(self):
+        return self.status.get('p3_splice') or {}
+    def splice_running(self):
+        return bool(self.splice_status().get('running')) or self.running == 'splice tuning'
+    def splice_stage(self):
+        # Klipper decides while it runs / waits / just finished; before the start the wizard steps
+        sp = self.splice_status()
+        if self.splice_running():
+            return 'running'
+        if sp.get('state') in ('wait', 'grab'):
+            return sp['state']
+        if sp.get('state') == 'done' and not self.st_done_seen:
+            return 'done'
+        return self.st_step
+    def splice_values(self):
+        v = self.st
+        return 'HEAT=%.1f COMPRESSION=%.1f COOLING=%.1f' % (v['heat'], v['compression'], v['cooling'])
+    def splice_script(self):
+        a, b, v = self.st_inputs['A'], self.st_inputs['B'], self.st
+        return 'SPLICE_TUNE A=%d B=%d %s LENGTH=%d' % (a, b, self.splice_values(), v['length'])
+    def path_free(self):
+        return all((self.status.get('gcode_button ' + k) or {}).get('state') != 'PRESSED'
+                   for k in ('home_1', 'home_2'))
+    def touch_values(self, x, y, keys):
+        for k, key in enumerate(keys):
+            lo, hi, step = [(p[2], p[3], p[4]) for p in ST_PARAMS if p[0] == key][0]
+            y0 = ST_Y0 + k * ST_RH
+            if y0 <= y < y0 + ST_RH - 6 and x < 540:
+                if ST_MINUS[0] <= x < ST_MINUS[1]:
+                    self.st[key] = max(lo, round(self.st[key] - step, 2))
+                elif ST_PLUS[0] <= x < ST_PLUS[1]:
+                    self.st[key] = min(hi, round(self.st[key] + step, 2))
+                return True
+        return False
+    def touch_splice(self, kind, x, y):
+        if kind == 'press':
+            self.pressed = self.bar_index(x) if y >= H - BAR else None
+            return
+        if kind == 'release':
+            self.pressed = None
+            return
+        if kind != 'tap':
+            return
+        stage = self.splice_stage()
+        if stage == 'running':
+            if inside(ST_STOP, x, y) or y >= H - BAR:
+                self.st_message = 'stopping ...'
+            return                          # locked while it runs; Klipper stops on the STOP press
+        if stage == 'done':
+            if inside(ST_NEW, x, y) or inside(MENU_BACK, x, y):
+                self.st_done_seen = True
+                self.st_step = 'inputs'
+                self.st_message = ''
+                if inside(MENU_BACK, x, y):
+                    self.page = 'menu'
+            return
+        if stage == 'grab':
+            if inside(MENU_BACK, x, y):     # Abort: nothing moves, the string stays in the path
+                self.st_message = ''
+                self.st_step = 'inputs'
+                self.run('SPLICE_TUNE_ABORT', 'splice tuning abort')
+            elif inside(ST_AGAIN, x, y):
+                self.st_message = ''
+                self.st_finishing = True
+                self.run('SPLICE_TUNE_FEED LENGTH=%d' % ST_FEED_MM, 'splice tuning', timeout=600)
+            elif inside(ST_PUSH, x, y):
+                self.st_message = ''
+                self.st_finishing = True
+                self.st_done_seen = False
+                self.run('SPLICE_TUNE_CUT', 'splice tuning', timeout=600)
+            return
+        if stage == 'wait':
+            if self.touch_values(x, y, ST_WAIT_KEYS):
+                return
+            if inside(MENU_BACK, x, y):     # Abort: nothing moves, the string stays in the path
+                self.st_message = ''
+                self.st_step = 'inputs'
+                self.run('SPLICE_TUNE_ABORT', 'splice tuning abort')
+            elif inside(ST_AGAIN, x, y):
+                self.st_message = ''
+                self.st_finishing = False
+                self.run('SPLICE_TUNE_AGAIN ' + self.splice_values(), 'splice tuning', timeout=3600)
+            elif inside(ST_PUSH, x, y):
+                self.st_message = ''
+                self.st_done_seen = False
+                self.st_finishing = True
+                self.run('SPLICE_TUNE_FINISH OUT=%d' % self.st['out'], 'splice tuning', timeout=3600)
+            return
+        # wizard steps before the start
+        if inside(MENU_BACK, x, y):
+            self.page = 'menu'
+            return
+        if stage == 'inputs':
+            for key, r in ST_AB:
+                if inside(r, x, y):
+                    self.st_pick = key
+                    return
+            if y >= H - BAR:
+                i = self.bar_index(x)
+                ins = self.inputs()
+                if i >= len(ins) or ins[i].get('state') not in ('detected', 'homed'):
+                    self.st_message = 'input %d has no filament' % (i + 1,)
+                    return
+                other = 'B' if self.st_pick == 'A' else 'A'
+                if self.st_inputs[other] == i + 1:
+                    self.st_message = 'A and B must be different inputs'
+                    return
+                self.st_inputs[self.st_pick] = i + 1
+                self.st_message = ''
+                if self.st_pick == 'A' and self.st_inputs['B'] is None:
+                    self.st_pick = 'B'
+                return
+            if inside(ST_NEXT, x, y):
+                if self.st_inputs['A'] is None or self.st_inputs['B'] is None:
+                    self.st_message = 'pick input A and input B first'
+                else:
+                    self.st_message = ''
+                    self.st_step = 'prepare'
+            return
+        if stage == 'prepare':
+            if inside(ST_PREV, x, y):
+                self.st_step, self.st_message = 'inputs', ''
+            elif inside(ST_TUBE, x, y):
+                self.st_tube_ok = not self.st_tube_ok
+            elif inside(ST_NEXT, x, y):
+                if not self.st_tube_ok:
+                    self.st_message = 'confirm the PTFE tube first'
+                elif not self.path_free():
+                    self.st_message = 'filament at home_1 / home_2: retract it by hand first'
+                else:
+                    self.st_message = ''
+                    self.st_step = 'values'
+            return
+        if stage == 'values':
+            if self.touch_values(x, y, ST_VALUE_KEYS):
+                return
+            if inside(ST_PREV, x, y):
+                self.st_step, self.st_message = 'prepare', ''
+            elif inside(ST_START, x, y):
+                if self.busy_input() or self.running:
+                    self.st_message = 'busy: %s' % (self.running or 'input %d' % self.busy_input())
+                else:
+                    self.st_message = ''
+                    self.st_done_seen = False
+                    self.st_finishing = False
+                    self.run(self.splice_script(), 'splice tuning', timeout=3600)
+    def st_value(self, key):
+        v = self.st[key]
+        if key in ST_BASE:
+            base, unit = ST_BASE[key]
+            return '%+.1f  %.1f %s' % (v, max(0., base + 0.5 * v), unit)
+        if key in ('length', 'out'):
+            return '%d mm' % v
+        return str(v)
+    def draw_params(self, d, keys):
+        for k, key in enumerate(keys):
+            label, lo, hi = [(p[1], p[2], p[3]) for p in ST_PARAMS if p[0] == key][0]
+            y0 = ST_Y0 + k * ST_RH
+            d.text((24, y0 + 9), label, font=self.f_small, fill=FG)
+            self.button(d, (ST_MINUS[0], y0, ST_MINUS[1], y0 + ST_RH - 6), '-',
+                        (70, 70, 80) if self.st[key] > lo else (40, 40, 46))
+            t = self.st_value(key)
+            tw = d.textlength(t, font=self.f_small)
+            d.text(((ST_MINUS[1] + ST_PLUS[0] - tw) / 2, y0 + 9), t, font=self.f_small, fill=FG)
+            self.button(d, (ST_PLUS[0], y0, ST_PLUS[1], y0 + ST_RH - 6), '+',
+                        (70, 70, 80) if self.st[key] < hi else (40, 40, 46))
+    def draw_status_line(self, d, msg, col, y=None):
+        d.text((24, y if y is not None else H - BAR - 30), msg[:72], font=self.f_small, fill=col)
+    def draw_head(self, d, sub):
+        d.text((24, 16), 'Splice tuning', font=self.f_big, fill=FG)
+        d.text((24, 70), sub, font=self.f_small, fill=(120, 170, 255))
+    def draw_splice(self, d):
+        sp = self.splice_status()
+        stage = self.splice_stage()
+        hist = sp.get('history') or []
+        err = lambda m: self.draw_status_line(d, m, (240, 110, 110))
+        if stage == 'inputs':
+            self.draw_head(d, 'Step 1 of 3: the two filaments')
+            self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+            d.text((24, 104), 'Input A is cut and B is spliced on (A -> B). "Try again"', font=self.f_small, fill=FG)
+            d.text((24, 130), 'later splices the other way round (B -> A).', font=self.f_small, fill=FG)
+            for key, r in ST_AB:
+                v = self.st_inputs[key]
+                sel = self.st_pick == key
+                d.rounded_rectangle(r, radius=12, fill=(60, 110, 200) if sel else (60, 60, 66),
+                                    outline=(255, 255, 255) if sel else None, width=3)
+                t = 'Input %s: %s' % (key, v if v else '-')
+                tw = d.textlength(t, font=self.f_mid)
+                d.text(((r[0] + r[2] - tw) / 2, (r[1] + r[3]) / 2 - 15), t, font=self.f_mid, fill=(255, 255, 255))
+            ok = self.st_inputs['A'] and self.st_inputs['B']
+            self.button(d, ST_NEXT, 'Next', (40, 140, 70) if ok else (60, 60, 66))
+            if self.st_message:
+                err(self.st_message)
+            else:
+                self.draw_status_line(d, 'tap Input A or B, then a loaded input below', DIM)
+            sel = (self.st_inputs['A'] or 0) - 1 if self.st_pick == 'A' else (self.st_inputs['B'] or 0) - 1
+            self.draw_bar(d, sel if sel >= 0 else None)
+            return
+        if stage == 'prepare':
+            self.draw_head(d, 'Step 2 of 3: prepare (inputs %s -> %s)' % (self.st_inputs['A'], self.st_inputs['B']))
+            self.button(d, MENU_BACK, 'Cancel', (70, 70, 80))
+            free = self.path_free()
+            lines = [('1. Filament loaded in both inputs (they turn orange).', FG),
+                     ('2. Nothing else in the path: home_1 / home_2 %s' % ('free' if free else 'NOT FREE'),
+                      FG if free else (240, 110, 110)),
+                     ('3. PTFE tube plugged into the outlet, its other end', FG),
+                     ('    out of the extruder: the splices come out there.', FG)]
+            for k, (t, col) in enumerate(lines):
+                d.text((24, 104 + 34 * k), t, font=self.f_small, fill=col)
+            ok = self.st_tube_ok
+            d.rounded_rectangle(ST_TUBE, radius=12, fill=(40, 140, 70) if ok else (60, 60, 66))
+            bx, by = ST_TUBE[0] + 18, (ST_TUBE[1] + ST_TUBE[3]) // 2
+            d.rectangle((bx, by - 14, bx + 28, by + 14), outline=(255, 255, 255), width=3)
+            if ok:
+                d.line((bx + 5, by, bx + 12, by + 8, bx + 24, by - 9), fill=(255, 255, 255), width=4)
+            d.text((bx + 44, by - 15), 'Tube plugged in, end free', font=self.f_mid, fill=(255, 255, 255))
+            self.button(d, ST_PREV, '< Back', (70, 70, 80))
+            self.button(d, ST_NEXT, 'Next', (40, 140, 70) if ok and free else (60, 60, 66))
+            if self.st_message:
+                err(self.st_message)
+            self.draw_bar(d)
+            return
+        if stage == 'values':
+            self.draw_head(d, 'Step 3 of 3: splice values (offsets, real value shown)')
+            self.button(d, MENU_BACK, 'Cancel', (70, 70, 80))
+            self.draw_params(d, ST_VALUE_KEYS)
+            self.button(d, ST_PREV, '< Back', (70, 70, 80))
+            self.button(d, ST_START, 'Start', (40, 140, 70))
+            if self.st_message:
+                err(self.st_message)
+            elif sp.get('state') in ('failed', 'stopped'):
+                err(sp.get('error') or sp.get('state'))
+            else:
+                self.draw_status_line(d, 'input %s -> %s, first piece %d mm past the blade'
+                                      % (self.st_inputs['A'], self.st_inputs['B'], self.st['length']), DIM)
+            self.draw_bar(d)
+            return
+        if stage == 'running':
+            out = self.st_finishing or sp.get('step') in ('out', 'feed_out', 'push')
+            steps = ST_OUT_STEPS if out else ST_ROUND_STEPS
+            self.draw_head(d, 'Pushing out / cutting' if out else 'Splice %d running: input %s -> %s'
+                           % (max(1, sp.get('round') or 1), sp.get('from') or self.st_inputs['A'] or '-',
+                              sp.get('to') or self.st_inputs['B'] or '-'))
+            keys = [k for k, t in steps]
+            cur = keys.index(sp.get('step')) if sp.get('step') in keys else -1
+            for k, (key, text) in enumerate(steps):
+                y = 100 + 23 * k
+                done = k < cur
+                col = (120, 220, 120) if done else ((250, 200, 50) if k == cur else DIM)
+                d.text((24, y), 'ok' if done else ('>' if k == cur else ''), font=self.f_small, fill=col)
+                d.text((64, y), text, font=self.f_small, fill=col)
+            msg = sp.get('message') or ''
+            words, lines = msg.split(), ['']
+            for w_ in words:
+                if len(lines[-1]) + len(w_) + 1 > 18:
+                    lines.append('')
+                lines[-1] = (lines[-1] + ' ' + w_).strip()
+            for k, t in enumerate(lines[:6]):
+                d.text((570, 104 + 28 * k), t, font=self.f_small, fill=(240, 200, 80))
+            self.button(d, ST_STOP, 'STOP', (200, 40, 40))
+            if self.st_message:
+                err(self.st_message)
+            self.draw_bar(d)
+            return
+        if stage == 'grab':
+            self.draw_head(d, 'Grab the filament end at the outlet')
+            self.button(d, MENU_BACK, 'Abort', (110, 60, 60))
+            ls = sp.get('last_splice_mm')
+            lines = [('The filament end is %.0f mm past the encoder,' % (sp.get('out_mm') or 0.), FG),
+                     ('out at the outlet: take hold of it.', FG),
+                     ('', FG),
+                     (('Last splice: %.0f mm before the encoder' % -ls) if ls is not None and ls < 0 else
+                      ('Last splice: %.0f mm past the encoder' % ls) if ls is not None else '', (240, 200, 80)),
+                     ('', FG),
+                     ('Feed more until the length is reached,', FG),
+                     ('then Cut + retract (path cleared).', FG)]
+            for k, (t, col) in enumerate(lines):
+                d.text((24, 104 + 30 * k), t, font=self.f_small, fill=col)
+            self.button(d, ST_AGAIN, 'Feed %d mm' % ST_FEED_MM, (60, 110, 200))
+            self.button(d, ST_PUSH, 'Cut + retract', (40, 140, 70))
+            if self.st_message:
+                err(self.st_message)
+            self.draw_bar(d)
+            return
+        if stage == 'wait':
+            last = hist[-1] if hist else {}
+            self.draw_head(d, 'Splice %d done (input %s -> %s): check it in the tube'
+                           % (sp.get('round', 0), last.get('frm', '-'), last.get('to', '-')))
+            self.button(d, MENU_BACK, 'Abort', (110, 60, 60))
+            self.draw_params(d, ST_WAIT_KEYS)
+            self.button(d, ST_AGAIN, 'Try again', (40, 140, 70))
+            nf, nt = sp.get('next_from'), sp.get('next_to')
+            if nf:
+                t = 'input %d -> %d' % (nf, nt)
+                tw = d.textlength(t, font=self.f_small)
+                d.text(((ST_AGAIN[0] + ST_AGAIN[2] - tw) / 2, ST_AGAIN[3] - 30), t, font=self.f_small,
+                       fill=(220, 255, 220))
+            self.button(d, ST_PUSH, 'Push out', (60, 110, 200))
+            if self.st_message:
+                err(self.st_message)
+            else:
+                self.draw_status_line(d, 'Try again with new values, or Push out to finish and clear the path',
+                                      (240, 200, 80))
+            self.draw_bar(d)
+            return
+        # done
+        self.draw_head(d, 'Done: the path is clear')
+        self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        d.text((24, 104), 'Pull the string out at the outlet and check the splices:', font=self.f_small, fill=FG)
+        for k, h in enumerate(hist[-6:]):
+            d.text((24, 140 + 30 * k), '%d: input %d -> %d   heat %.1f s, compr. %.1f mm, cool %.1f s'
+                   % (h['round'], h['frm'], h['to'], h['heat_s'], h['compression_mm'], h['cool_s']),
+                   font=self.f_small, fill=FG)
+        self.button(d, ST_NEW, 'New tuning', (60, 110, 200))
+        self.draw_bar(d)
+    def n_inputs(self):
+        # inputs in use: 4 or 8 by the machine type (p3_inputs count)
+        return max(1, int((self.status.get('p3_inputs') or {}).get('count') or N))
+    def bar_index(self, x):
+        n = self.n_inputs()
+        return min(n - 1, x * n // W)
+    # usage counters (p3_usage, EEPROM)
+    def fw_backups(self):
+        # backups of the original firmware kept on the CM3, newest first: [(name, info dict)]
+        try:
+            bins = sorted((f for f in os.listdir(FW_KEEP) if f.endswith('.bin')),
+                          key=lambda f: os.path.getmtime(os.path.join(FW_KEEP, f)), reverse=True)
+        except OSError:
+            return []
+        out = []
+        for name in bins:
+            info = {'usb_ok': os.path.exists(os.path.join(FW_KEEP, name[:-4] + '.usb-ok'))}
+            try:
+                with open(os.path.join(FW_KEEP, name[:-4] + '.txt')) as f:
+                    for line in f:
+                        k, _, v = line.partition(':')
+                        info[k.strip()] = v.strip()
+            except OSError:
+                pass
+            out.append((name, info))
+        return out
+    def rs_backup(self):
+        # newest backup of the original firmware on the CM3: (name, info dict) or None
+        b = self.fw_backups()
+        return b[0] if b else None
+    def fw_existing(self):
+        # a backup of exactly the firmware on the MCU (same version and serial number) is on the CM3
+        ver, ser = self.fw_info.get('version'), self.fw_info.get('serial')
+        if not ver or not ser:
+            return None
+        for name, info in self.fw_backups():
+            if info.get('firmware version') == ver and info.get('serial number') == ser:
+                return name, info
+        return None
+    def rs_run(self):
+        self.rs_stage, self.rs_msg, self.rs_t0 = 'running', '', time.monotonic()
+        def worker():
+            rc, out, err = self.fw_sudo([FW_MCU, 'restore'], 1800)
+            if rc != 0:
+                self.rs_stage, self.rs_msg = 'error', self.fw_err_text(out, err)
+                return
+            # the MCU runs its original firmware now: touch comes from its serial line (MCU setup page)
+            r = self.fw_detect()
+            self.rs_stage = None
+            if r is True:
+                self.fw_stage, self.fw_msg = 'found', ''
+                self.fw_disc_top = 0
+                self.page = 'fw'
+                self.fw_start_reader()
+            else:
+                self.rs_stage, self.rs_msg = 'error', 'restored, but the original firmware does not answer'
+        threading.Thread(target=worker, daemon=True).start()
+    def touch_restore(self, kind, x, y):
+        if kind != 'tap' or self.rs_stage == 'running':
+            return
+        if inside(MENU_BACK, x, y):
+            self.page, self.rs_stage = 'menu', None
+            return
+        if self.rs_stage == 'confirm':
+            if inside(RS_BTN, x, y):
+                self.rs_run()
+            elif inside(RS_CANCEL, x, y):
+                self.rs_stage = None
+            return
+        if inside(RS_BTN, x, y) and self.rs_backup():
+            self.rs_stage, self.rs_msg = 'confirm', ''
+    def draw_restore(self, d):
+        d.text((24, 16), 'Original firmware', font=self.f_big, fill=FG)
+        if self.rs_stage != 'running':
+            self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        b = self.rs_backup()
+        if not b:
+            d.text((24, 100), 'No backup of the original MCU firmware on this P3.', font=self.f_small, fill=FG)
+            d.text((24, 130), '(made by the MCU setup before the first update to Klipper)', font=self.f_small, fill=DIM)
+            return
+        name, info = b
+        rows = [('Version', info.get('firmware version', '?')), ('Saved', (info.get('date') or '?')[:19].replace('T', ' ')),
+                ('sha256', (info.get('sha256') or '?')[:16] + '...'), ('File', name[:44])]
+        for k, (a, v) in enumerate(rows):
+            d.text((24, 96 + 30 * k), a, font=self.f_small, fill=DIM)
+            d.text((150, 96 + 30 * k), v, font=self.f_small, fill=FG)
+        st = self.rs_stage
+        if st == 'running':
+            d.text((24, 230), 'Restoring ... %d s (do not switch the P3 off)' % (time.monotonic() - self.rs_t0,),
+                   font=self.f_small, fill=(240, 180, 60))
+            for k, line in enumerate(self.fw_log_tail()):
+                d.text((24, 262 + 26 * k), line[:76], font=self.f_small, fill=DIM)
+            return
+        if st == 'confirm':
+            d.text((24, 230), 'Replace Klipper on the MCU with this firmware?', font=self.f_small, fill=(240, 180, 60))
+            d.text((24, 258), 'About 3-5 minutes. Klipper stops working until the MCU is updated again.',
+                   font=self.f_small, fill=FG)
+            self.button(d, RS_BTN, 'Restore now', (170, 60, 50))
+            self.button(d, RS_CANCEL, 'Cancel', (70, 70, 80))
+            return
+        d.text((24, 230), 'Writes this backup back to the MCU. Afterwards the MCU setup page', font=self.f_small, fill=FG)
+        d.text((24, 258), 'appears; from there the MCU can be updated to Klipper again.', font=self.f_small, fill=FG)
+        self.button(d, RS_BTN, 'Restore', (60, 110, 200))
+        if st == 'error':
+            d.text((24, 400), self.rs_msg[:72], font=self.f_small, fill=(240, 110, 110))
+            if len(self.rs_msg) > 72:
+                d.text((24, 428), self.rs_msg[72:144], font=self.f_small, fill=(240, 110, 110))
+    def touch_usage(self, kind, x, y):
+        if kind != 'tap':
+            return
+        if inside(MENU_BACK, x, y):
+            self.page = 'menu'
+    def draw_usage(self, d):
+        u = self.status.get('p3_usage') or {}
+        d.text((24, 16), 'Usage', font=self.f_big, fill=FG)
+        self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        if not u.get('ok'):
+            d.text((24, 100), 'EEPROM not readable: %s' % ((u.get('error') or '-')[:50],), font=self.f_small,
+                   fill=(240, 110, 110))
+            return
+        rows = [('Total splices', '%s' % u.get('total_splices')), ('Total filament', '%.1f m' % (u.get('total_m') or 0.)),
+                ('Splices since tube change', '%s' % u.get('tube_splices')),
+                ('Filament since tube change', '%.1f m' % (u.get('tube_m') or 0.)),
+                ('Machine', '%s inputs (type %s), batch %s' % (u.get('inputs'), u.get('machine_type'), u.get('batch'))),
+                ('Serial number', '%s' % u.get('serial'))]
+        for k, (a, b) in enumerate(rows):
+            d.text((24, 92 + 40 * k), a, font=self.f_small, fill=DIM)
+            d.text((330, 88 + 40 * k), b, font=self.f_mid, fill=FG)
+        if not u.get('writable'):
+            d.text((24, H - 40), 'read only: %s' % ((u.get('error') or '')[:50],), font=self.f_small, fill=(240, 110, 110))
+    # MCU setup: original firmware -> backup -> USB -> Klipper
+    def fw_sudo(self, args, timeout):
+        try:
+            r = subprocess.run(['sudo', '-n'] + args, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, r.stdout.strip(), r.stderr.strip()
+        except Exception as e:
+            return 1, '', str(e)
+    def fw_err_text(self, out, err):
+        for line in reversed((err or out or '').splitlines()):
+            line = line.strip()
+            if line:
+                return line.replace('p3-mcu: ', '').replace('p3-klipper-fw: ', '')
+        return 'failed'
+    def fw_start_reader(self):
+        self.fw_stop_reader()
+        baud = int(self.fw_info.get('baud') or 115200)
+        stop = threading.Event()
+        def reader():
+            try:
+                import serial
+                ser = serial.Serial(FW_PORT, baud, timeout=0.2)
+            except Exception as e:
+                self.fw_msg = 'touch not available: %s' % (e,)
+                self.fw_reader_lost = True              # fw_tick takes the port back
+                return
+            buf, pos = b'', None
+            try:
+                while not stop.is_set():
+                    try:
+                        buf += ser.read(256)
+                    except Exception:
+                        # someone else opened the port (Klipper started): no touch until it is taken back
+                        if not stop.is_set():
+                            self.fw_reader_lost = True
+                        return
+                    while b'\n' in buf:
+                        line, buf = buf.split(b'\n', 1)
+                        f = line.decode('ascii', 'replace').strip().split(',')
+                        if len(f) >= 3 and f[0] == '2' and f[1] == '1003':
+                            try:
+                                if f[2] in ('0', '2') and len(f) >= 5:
+                                    xy = (int(f[3], 16), int(f[4], 16))
+                                    if f[2] == '0':
+                                        pos = xy
+                                        self.fw_queue({'type': 'press', 'x': xy[0], 'y': xy[1]})
+                                elif f[2] == '1' and pos is not None:
+                                    self.fw_queue({'type': 'tap', 'x': pos[0], 'y': pos[1]})
+                                    self.fw_queue({'type': 'release', 'x': pos[0], 'y': pos[1]})
+                                    pos = None
+                            except ValueError:
+                                pass
+            finally:
+                ser.close()
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        self.fw_reader = (t, stop)
+    def fw_stop_reader(self):
+        if self.fw_reader:
+            t, stop = self.fw_reader
+            stop.set()
+            t.join(2.)
+            self.fw_reader = None
+    def fw_queue(self, ev):
+        with self.fw_lock:
+            self.fw_events.append(ev)
+    def fw_detect(self, hold_page=False):
+        # True: original firmware (touch from its serial line); 'write': left in the bootloader by an interrupted
+        # update (only finishing it is safe); False: neither
+        rc, out, err = self.fw_sudo([FW_MCU, 'detect', '--hold'], 90)
+        f = (out.splitlines() or [''])[-1].split()
+        if rc == 0 and f and f[0] == 'original' and len(f) >= 3:
+            self.fw_info.update({'version': f[1], 'baud': f[2], 'serial': f[3] if len(f) > 3 else ''})
+            return True
+        if rc == 0 and f and f[0] == 'bootloader-write':
+            return 'write'
+        return False
+    def fw_tick(self):
+        with self.fw_lock:
+            evs, self.fw_events = self.fw_events, []
+        for ev in evs:
+            self.handle_touch(ev)
+        state = (self.status.get('webhooks') or {}).get('state')
+        now = time.monotonic()
+        if self.fw_stage == 'flash_done' and state == 'ready':
+            self.fw_stage = None
+            self.page = 'main'
+            self.cal_checked = False            # the touch calibration (if any) comes next
+            return
+        # Moonraker must answer (Klipper itself may be stopped, e.g. held off after a backup)
+        if self.fw_reader_lost and self.fw_stage in ('found', 'backup_done', 'usb_done', 'error') \
+                and not self.fw_busy:
+            # touch lost (e.g. Klipper was started): stop and hold Klipper again, then read touch again
+            self.fw_reader_lost, self.fw_busy = False, True
+            self.fw_reader = None
+            def retake():
+                try:
+                    if self.fw_detect() is True:
+                        self.fw_start_reader()
+                finally:
+                    self.fw_busy = False
+            threading.Thread(target=retake, daemon=True).start()
+            return
+        if self.fw_stage is not None or self.fw_busy or self.rs_stage == 'running' or not (self.ok or self.mr_up):
+            return
+        if state == 'ready':
+            self.fw_notready = None
+            self.fw_next = 0.                   # the next time Klipper is not ready: ask the MCU again
+            return
+        if self.fw_notready is None:
+            self.fw_notready = now
+        if now - self.fw_notready < FW_WAIT or now < self.fw_next:
+            return
+        self.fw_busy = True
+        def worker():
+            try:
+                r = self.fw_detect()
+                if r == 'write':                        # no touch in the bootloader: finish the update now
+                    self.page = 'fw'
+                    self.fw_busy = False
+                    self.fw_step('flash')
+                    return
+                if r:
+                    self.fw_stage = 'found'
+                    self.fw_msg = ''
+                    self.page = 'fw'
+                    self.fw_start_reader()
+                else:
+                    self.fw_next = time.monotonic() + FW_RECHECK
+            finally:
+                self.fw_busy = False
+        threading.Thread(target=worker, daemon=True).start()
+    def fw_step(self, stage):
+        # one step as a root command; the touch reader is off while the MCU's serial line is in use
+        self.fw_stage, self.fw_msg, self.fw_t0, self.fw_busy = stage, '', time.monotonic(), True
+        def worker():
+            try:
+                if stage == 'backup':
+                    self.fw_stop_reader()
+                    rc, out, err = self.fw_sudo([FW_MCU, 'backup', '--stop-klipper', '--keep-klipper-off'], 900)
+                    ok = rc == 0
+                    if self.fw_detect() is True:        # the firmware restarted: its line rate may differ now
+                        self.fw_start_reader()
+                    last = (out.splitlines() or [''])[-1].split()
+                    if ok and len(last) == 2 and last[0] == 'usb-ok':
+                        # a stick was plugged in during the backup: already copied there and verified
+                        self.fw_info['file'] = last[1]
+                        self.fw_ok_or_err(True, 'usb_done', 'found', out, err)
+                    else:
+                        self.fw_ok_or_err(ok, 'backup_done', 'found', out, err)
+                elif stage == 'usb':
+                    rc, out, err = self.fw_sudo([FW_MCU, 'backup-usb'], 300)
+                    if rc == 0:
+                        self.fw_info['file'] = (out.splitlines() or [''])[-1]
+                    self.fw_ok_or_err(rc == 0, 'usb_done', 'backup_done', out, err)
+                elif stage == 'flash':
+                    self.fw_stop_reader()
+                    rc, out, err = self.fw_sudo([FW_FW, 'flash'], 1800)
+                    if rc != 0 and self.fw_detect() is True:   # still the original firmware: touch again
+                        self.fw_start_reader()
+                    self.fw_ok_or_err(rc == 0, 'flash_done', 'usb_done', out, err)
+            finally:
+                self.fw_busy = False
+        threading.Thread(target=worker, daemon=True).start()
+    def fw_ok_or_err(self, ok, good, back, out, err):
+        if ok:
+            self.fw_stage = good
+        else:
+            self.fw_stage, self.fw_back, self.fw_msg = 'error', back, self.fw_err_text(out, err)
+    def fw_disc_rows(self):
+        return (FW_DISC_BOX[3] - FW_DISC_BOX[1]) // FW_DISC_LH
+    def fw_disc_max(self):
+        return max(0, self.fw_disc_n - self.fw_disc_rows())
+    def fw_disc_read(self):
+        # read to the end: the last line is visible (or nothing drawn yet: not read)
+        return self.fw_disc_n > 0 and self.fw_disc_top >= self.fw_disc_max()
+    def fw_disc_wrap(self, d):
+        words, lines = FW_DISCLAIMER.split(), ['']
+        width = FW_DISC_BOX[2] - FW_DISC_BOX[0] - 8
+        for w in words:
+            t = (lines[-1] + ' ' + w).strip()
+            if d.textlength(t, font=self.f_small) <= width:
+                lines[-1] = t
+            else:
+                lines.append(w)
+        return lines
+    def fw_disc_thumb(self):
+        t0, t1 = FW_DISC_TRACK[1], FW_DISC_TRACK[3]
+        n, rows = max(1, self.fw_disc_n), self.fw_disc_rows()
+        if n <= rows:
+            return t0, t1
+        h = max(16, (t1 - t0) * rows // n)
+        y = t0 + (t1 - t0 - h) * self.fw_disc_top // max(1, self.fw_disc_max())
+        return y, y + h
+    def touch_fw(self, kind, x, y):
+        if kind != 'tap' or self.fw_busy:
+            return
+        if self.fw_stage == 'found':
+            rows = self.fw_disc_rows()
+            if inside(FW_DISC_UP, x, y):
+                self.fw_disc_top = max(0, self.fw_disc_top - (rows - 1))
+                return
+            if inside(FW_DISC_DOWN, x, y):
+                self.fw_disc_top = min(self.fw_disc_max(), self.fw_disc_top + (rows - 1))
+                return
+            if inside(FW_DISC_TRACK, x, y):
+                ty0, ty1 = self.fw_disc_thumb()
+                step = (rows - 1) if y > ty1 else (-(rows - 1) if y < ty0 else 0)
+                self.fw_disc_top = max(0, min(self.fw_disc_max(), self.fw_disc_top + step))
+                return
+            if inside(FW_BTN, x, y) and not self.fw_disc_read():
+                self.fw_msg = 'scroll the text to its end first'
+                return
+        if not inside(FW_BTN, x, y):
+            return
+        if self.fw_stage == 'found':
+            ex = self.fw_existing()
+            if ex:                                      # already backed up on this P3: no second read
+                self.fw_info['file'] = ex[0]
+                self.fw_stage = 'usb_done' if ex[1].get('usb_ok') else 'backup_done'
+                self.fw_msg = ''
+                return
+        nxt = {'found': 'backup', 'backup_done': 'usb', 'usb_done': 'flash'}.get(self.fw_stage)
+        if nxt:
+            self.fw_step(nxt)
+        elif self.fw_stage == 'error' and self.fw_back:
+            self.fw_stage, self.fw_msg = self.fw_back, ''
+    def fw_log_tail(self, n=3):
+        try:
+            with open(FW_LOG) as f:
+                return [l.rstrip() for l in f.readlines()[-n:]]
+        except OSError:
+            return []
+    def draw_fw(self, d):
+        st = self.fw_stage
+        info = self.fw_info
+        d.text((24, 16), 'MCU setup', font=self.f_big, fill=FG)
+        d.text((24, 70), 'The MCU still runs its original firmware (version %s).' % (info.get('version', '?'),),
+               font=self.f_small, fill=(120, 170, 255))
+        if st == 'found':
+            # disclaimer with a scrollbar; Backup only once its end is visible
+            lines = self.fw_disc_wrap(d)
+            self.fw_disc_n = len(lines)
+            rows = self.fw_disc_rows()
+            self.fw_disc_top = min(self.fw_disc_top, self.fw_disc_max())
+            d.rounded_rectangle(FW_DISC_BOX, radius=8, outline=(70, 70, 80), width=2)
+            for k, line in enumerate(lines[self.fw_disc_top:self.fw_disc_top + rows]):
+                d.text((FW_DISC_BOX[0] + 8, FW_DISC_BOX[1] + 4 + FW_DISC_LH * k), line, font=self.f_small, fill=FG)
+            self.button(d, FW_DISC_UP, '^', (70, 70, 80) if self.fw_disc_top > 0 else (40, 40, 46))
+            self.button(d, FW_DISC_DOWN, 'v', (70, 70, 80) if self.fw_disc_top < self.fw_disc_max() else (40, 40, 46))
+            d.rounded_rectangle(FW_DISC_TRACK, radius=6, fill=(40, 40, 46))
+            ty0, ty1 = self.fw_disc_thumb()
+            d.rounded_rectangle((FW_DISC_TRACK[0] + 6, ty0, FW_DISC_TRACK[2] - 6, ty1), radius=6, fill=(150, 150, 160))
+            read = self.fw_disc_read()
+            ex = self.fw_existing()
+            self.button(d, FW_BTN, 'Continue' if ex else 'Backup', (60, 110, 200) if read else (60, 60, 66))
+            if not read:
+                hint = 'Scroll the text to its end (v) to continue.'
+            elif ex:
+                hint = 'This firmware is already backed up on the P3 (%s).' % ((ex[1].get('date') or '')[:16].replace('T', ' '),)
+            else:
+                hint = 'Read to the end, then tap Backup (about 3-4 minutes).'
+            d.text((24, H - 100), hint, font=self.f_small, fill=FG if read else (240, 180, 60))
+            if self.fw_msg and not read:
+                d.text((24, H - 70), self.fw_msg[:72], font=self.f_small, fill=(240, 110, 110))
+            return
+        cur = {'found': 0, 'backup': 0, 'backup_done': 1, 'usb': 1, 'usb_done': 2, 'flash': 2,
+               'flash_done': 3}.get(st, {'found': 0, 'backup_done': 1, 'usb_done': 2}.get(self.fw_back, 0))
+        for k, (key, text) in enumerate(FW_STEPS):
+            y = 104 + 30 * k
+            done = k < cur
+            col = (120, 220, 120) if done else ((250, 200, 50) if k == cur else DIM)
+            d.text((24, y), 'ok' if done else ('>' if k == cur else ''), font=self.f_small, fill=col)
+            d.text((64, y), '%d. %s' % (k + 1, text), font=self.f_small, fill=col)
+        running = st in ('backup', 'usb', 'flash')
+        text, button, col = '', None, (60, 110, 200)
+        if st == 'found':
+            text, button = 'First back up the original firmware (about 3-4 minutes).', 'Backup'
+        elif st == 'backup_done':
+            text, button = 'Backup finished. Plug in a USB stick (FAT32), then tap Proceed.', 'Proceed'
+        elif st == 'usb_done':
+            text = 'Backup copied to the USB stick and verified: you can remove it.\n%s' % (info.get('file', ''),)
+            button, col = 'Update MCU to Klipper', (40, 140, 70)
+        elif st == 'flash_done':
+            text = 'MCU updated to Klipper: Klipper is starting ...'
+        elif st == 'error':
+            text, button, col = self.fw_msg[:72], 'Back', (110, 60, 60)
+        elif running:
+            text = '%s ... %d s (do not switch the P3 off)' % (dict(FW_STEPS)[st], time.monotonic() - self.fw_t0)
+        for k, line in enumerate(text.split('\n')[:2]):
+            d.text((24, 210 + 28 * k), line[:72], font=self.f_small,
+                   fill=(240, 110, 110) if st == 'error' else ((240, 180, 60) if running else (FG if k == 0 else DIM)))
+        if running:
+            for k, line in enumerate(self.fw_log_tail()):
+                d.text((24, 244 + 26 * k), line[:76], font=self.f_small, fill=DIM)
+        elif button:
+            self.button(d, FW_BTN, button, col)
+        if self.fw_msg and st != 'error':
+            d.text((24, H - 40), self.fw_msg[:72], font=self.f_small, fill=(240, 110, 110))
+        if st == 'error' and len(self.fw_msg) > 72:      # long errors: the rest on the second line
+            d.text((24, 238), self.fw_msg[72:144], font=self.f_small, fill=(240, 110, 110))
+    def draw_bar(self, d, select=None):
+        ins = self.inputs()
+        n = self.n_inputs()
+        bw = W // n
+        busy = self.busy_input()
+        for i in range(n):
+            st = ins[i]['state'] if i < len(ins) else 'unknown'
+            col = COL[st]
+            if st == 'error' and not self.flash:
+                col = COL['error_off']
+            if busy and busy != i + 1:
+                col = tuple(c // 3 for c in col)        # dimmed: only one input at a time
+            x0, y0, x1, y1 = i * bw + 4, H - BAR + 4, (i + 1) * bw - 4, H - 4
+            if self.pressed == i:
+                col = tuple(min(255, c + 50) for c in col)
+            d.rounded_rectangle((x0, y0, x1, y1), radius=12, fill=col)
+            if select == i:
+                d.rounded_rectangle((x0 - 3, y0 - 3, x1 + 3, y1 + 1), radius=14, outline=(255, 255, 255), width=4)
+            label = str(i + 1)
+            tw = d.textlength(label, font=self.f_big)
+            ty = y0 + (BAR - 8 - 52) / 2 - (10 if st == 'busy' else 0)
+            d.text(((x0 + x1 - tw) / 2, ty), label, font=self.f_big,
+                   fill=(255, 255, 255) if st != 'empty' else (200, 200, 200))
+            if st == 'busy':
+                sw = d.textlength('stop', font=self.f_small)
+                d.text(((x0 + x1 - sw) / 2, y1 - 28), 'stop', font=self.f_small, fill=(255, 255, 255))
+    def pc_step(self):
+        prompt = (self.status.get('p3_inputs') or {}).get('prompt') or ''
+        for k, (name, key) in enumerate(PC_STEPS):
+            if key and key in prompt:
+                return k
+        return 0
+    def draw_path_cal(self, d):
+        res = self.pc_result()
+        if self.pc_stage == 'running' and not self.running:
+            self.pc_stage = 'result'            # the command returned (done, failed or stopped)
+        d.text((24, 18), 'Path calibration', font=self.f_big, fill=FG)
+        if self.pc_stage == 'prepare':
+            self.button(d, PC_BACK, 'Back', (70, 70, 80))
+            lines = ['1. Load filament into one input (it turns orange).',
+                     '2. No other filament in the path (home_1 free).',
+                     '3. Plug the PTFE tube into the outlet and take its other',
+                     '    end out of the printer\'s extruder: the filament',
+                     '    comes out of it (about 1.2 m fed, about 15 minutes).',
+                     '4. Pick the input below, confirm the tube, then Start.']
+            for k, t in enumerate(lines):
+                d.text((24, 84 + 31 * k), t, font=self.f_small, fill=FG)
+            ok = self.pc_tube_ok
+            d.rounded_rectangle(PC_CONFIRM, radius=12, fill=(40, 140, 70) if ok else (60, 60, 66))
+            bx, by = PC_CONFIRM[0] + 18, (PC_CONFIRM[1] + PC_CONFIRM[3]) // 2
+            d.rectangle((bx, by - 14, bx + 28, by + 14), outline=(255, 255, 255), width=3)
+            if ok:
+                d.line((bx + 5, by, bx + 12, by + 8, bx + 24, by - 9), fill=(255, 255, 255), width=4)
+            d.text((bx + 44, by - 15), 'Tube plugged in, end free', font=self.f_mid, fill=(255, 255, 255))
+            if self.pc_message:
+                d.text((24, 362), self.pc_message[:64], font=self.f_small, fill=(240, 110, 110))
+            ready = self.pc_input is not None and ok
+            self.button(d, PC_START, 'Start input %d' % (self.pc_input + 1) if self.pc_input is not None else 'Start',
+                        (40, 140, 70) if ready else (60, 60, 66))
+            self.draw_bar(d, self.pc_input)
+            return
+        if self.pc_stage == 'running':
+            cur = self.pc_step()
+            for k, (name, key) in enumerate(PC_STEPS):
+                y = 76 + 25 * k
+                done = k < cur
+                col = (120, 220, 120) if done else ((250, 200, 50) if k == cur else DIM)
+                mark = 'ok' if done else ('>' if k == cur else '')
+                d.text((24, y), mark, font=self.f_small, fill=col)
+                d.text((70, y), name, font=self.f_small, fill=col)
+            enc = self.status.get('filament_encoder p3') or {}
+            if enc:
+                d.text((480, 86), 'encoder', font=self.f_small, fill=DIM)
+                d.text((480, 110), '%.1f mm' % enc.get('position', 0.), font=self.f_big, fill=FG)
+            d.text((24, H - BAR - 32), 'press input %d below to stop' % ((self.pc_input or 0) + 1),
+                   font=self.f_small, fill=DIM)
+            self.draw_bar(d, self.pc_input)
+            return
+        # result / waiting for the user
+        if res.get('state') == 'wait':
+            if res.get('stage') == 'fix':
+                head = 'Encoder %+.2f %%, home_2 %.2f mm past home_1' % (
+                    100. * (res['ratio'] - 1.), res.get('home_2', 0.))
+                lines = ['Now fix the filament end at the outlet', '(clamp it, it must not move),',
+                         'then press Proceed: the buffer is emptied', 'and filled again.']
+            else:
+                b = res.get('buffer') or {}
+                head = 'Buffer: max on %.1f / off %.1f, min on %.1f mm' % (
+                    b.get('max_on', 0), b.get('max_off', 0), b.get('min_on', 0))
+                lines = ['Now remove the fixation (filament free),', 'then press Proceed: the input goes back',
+                         'to its park position.']
+            d.text((24, 84), head, font=self.f_small, fill=(120, 220, 120))
+            for k, t in enumerate(lines):
+                d.text((24, 124 + 34 * k), t, font=self.f_mid, fill=(250, 200, 50))
+            if res.get('stage') == 'fix':
+                self.button(d, PC_FEED, 'Feed %d mm' % (PC_FEED_MM,),
+                            (60, 60, 66) if self.running else ACC)
+                if self.pc_extra or self.running:
+                    d.text((W - 260, 88), ('feeding ...' if self.running else 'fed %d mm more' % (self.pc_extra,)),
+                           font=self.f_small, fill=DIM)
+            self.button(d, PC_APPLY, 'Proceed', (40, 140, 70))
+            self.button(d, PC_DISCARD, 'Abort', (70, 70, 80))
+            self.draw_bar(d, self.pc_input)
+            return
+        self.button(d, PC_BACK, 'Back', (70, 70, 80))
+        if res.get('state') == 'done':
+            d.text((24, 80), 'home_2 %.2f mm past home_1 (reference)' % res.get('home_2', 0.), font=self.f_mid, fill=FG)
+            d.text((24, 114), 'encoder %.0f mm past home_1, %.0f past home_2%s' % (
+                res['encoder'], res.get('encoder_h2', 0.),
+                '' if not res.get('buffer_full_first') else ' (buffer full first)'), font=self.f_small, fill=DIM)
+            runs = res['runs']; used = res.get('used', len(runs))
+            shown = runs[-6:]
+            x = 24
+            lab = 'retract %d x %.0f mm:' % (len(runs), res['length'])
+            d.text((x, 142), lab, font=self.f_small, fill=DIM)
+            x += d.textlength(lab, font=self.f_small) + 10
+            for k, r in enumerate(shown):
+                is_used = k >= len(shown) - used
+                t = '%.2f' % r
+                d.text((x, 142), t, font=self.f_small, fill=FG if is_used else DIM)
+                x += d.textlength(t, font=self.f_small) + 14
+            d.text((24, 170), 'pulses/mm %.3f -> %.3f   (%+.2f %%)' % (
+                res['pulses_per_mm_old'], res['pulses_per_mm'], 100. * (res['ratio'] - 1.)),
+                font=self.f_mid, fill=(250, 200, 50))
+            b = res.get('buffer')
+            if b:
+                d.text((24, 208), 'buffer: max on %.2f, off %.2f, min on %.2f mm' % (
+                    b['max_on'], b['max_off'], b['min_on']), font=self.f_small, fill=FG)
+            d.text((24, 236), 'home_1 found at %+.2f mm after the encoder trip' % (res.get('drift_1', 0.),),
+                   font=self.f_small, fill=FG)
+            if res.get('applied'):
+                d.text((24, 262), 'applied', font=self.f_mid, fill=(120, 220, 120))
+            else:
+                self.button(d, PC_APPLY, 'Apply + save', (40, 140, 70))
+            self.button(d, PC_DISCARD, 'Discard', (70, 70, 80))
+        else:
+            d.text((24, 90), 'Not completed', font=self.f_mid, fill=(240, 110, 110))
+            err = ''
+            if self.pc_input is not None and self.pc_input < len(self.inputs()):
+                err = self.inputs()[self.pc_input].get('error') or ''
+            for k, line in enumerate([l for l in (err or self.message).split('; ') if l][:4]):
+                d.text((24, 136 + 30 * k), line[:62], font=self.f_small, fill=FG)
+            self.button(d, PC_DISCARD, 'Close', (70, 70, 80))
+        self.draw_bar(d, self.pc_input)
+    def draw_main(self, d):
+        wh = self.status.get('webhooks') or {}
+        kstate = wh.get('state', 'no connection') if self.ok else 'Moonraker not reachable'
+        d.text((24, 18), 'P3', font=self.f_big, fill=FG)
+        d.text((100, 30), 'Klipper: %s' % kstate, font=self.f_mid,
+               fill=(120, 220, 120) if kstate == 'ready' else (240, 120, 80))
+        self.button(d, MENU_BTN, 'Menu')
+        cam = self.status.get('p3_cam') or {}
+        y = 100
+        if cam:
+            d.text((24, y), 'Cam: %s' % ('drive %d' % cam['drive'] if cam.get('homed') else 'not homed'),
+                   font=self.f_mid, fill=FG)
+            y += 40
+        prompt = (self.status.get('p3_inputs') or {}).get('prompt') or ''
+        if prompt:
+            d.text((24, y), prompt[0].upper() + prompt[1:], font=self.f_big, fill=(250, 200, 50)); y += 60
+        elif self.running:
+            d.text((24, y), self.running + ' ...', font=self.f_mid, fill=(240, 180, 60)); y += 40
+        msg = self.message or (wh.get('state_message', '') if kstate != 'ready' else '')
+        for line in msg.splitlines()[:4]:
+            d.text((24, y), line[:60], font=self.f_small, fill=DIM); y += 28
+        for i, inp in enumerate(self.inputs()[:self.n_inputs()]):
+            if inp.get('error'):
+                d.text((24, y), 'input %d: %s' % (i + 1, inp['error'][:52]), font=self.f_small,
+                       fill=(240, 110, 110)); y += 28
+        d.text((24, H - BAR - 32), 'tap orange: home   hold: unload   tap running input: stop' if self.actions
+               else 'input actions are off', font=self.f_small, fill=DIM)
+        self.draw_bar(d)
+    def draw(self):
+        im = self.Image.new('RGB', (W, H), BG)
+        d = self.ImageDraw.Draw(im)
+        {'main': self.draw_main, 'menu': self.draw_menu, 'cal': self.draw_cal,
+         'pcal': self.draw_path_cal, 'manual': self.draw_manual, 'wifi': self.draw_wifi,
+         'kbd': self.draw_kbd, 'splice': self.draw_splice, 'cutter': self.draw_cutter, 'usage': self.draw_usage, 'fw': self.draw_fw,
+         'restore': self.draw_restore}[self.page](d)
+        return im
+    def show(self, im):
+        if self.fb is None:
+            return
+        data = im.tobytes('raw', 'BGRX')
+        if data == self.last_frame:
+            return
+        with open(self.fb, 'r+b') as f:
+            f.write(data)
+        self.last_frame = data
+    def view_key(self):
+        ins = self.inputs()
+        err = any(i.get('state') == 'error' for i in ins)
+        return json.dumps([self.page, self.ok, self.status.get('webhooks'), self.status.get('p3_cam'), ins,
+                           (self.status.get('p3_inputs') or {}).get('busy'),
+                           (self.status.get('p3_inputs') or {}).get('prompt'),
+                           self.running, self.message, self.pressed, self.cal_points, str(self.cal_result),
+                           self.last_touch, self.flash if err else None, self.pc_stage, self.pc_input,
+                           self.pc_message, self.pc_extra, self.wf_nets, sorted(self.wf_saved), self.wf_state,
+                           self.wf_busy, self.wf_message, self.wf_top, self.kb_ssid, self.kb_text, self.kb_mode,
+                           self.kb_show, self.ct_power, self.ct_time, self.ct_message,
+                           self.status.get('p3_cutter'), self.menu_top, self.st, self.st_inputs, self.st_pick, self.st_message,
+                           self.st_tube_ok, self.st_done_seen, self.st_step, self.st_finishing, self.status.get('p3_splice'),
+                           [(self.status.get('gcode_button ' + k) or {}).get('state') for k in ('home_1', 'home_2')] if self.page == 'splice' else None,
+                           self.mm_drives, self.mm_speed, self.mm_message,
+                           [(self.status.get('gcode_button ' + k) or {}).get('state') for k in
+                            ('home_1', 'home_2', 'buffer_min', 'buffer_max')] if self.page == 'manual' else None,
+                           (self.status.get('filament_encoder p3') or {}).get('position') if self.page == 'manual' else None, (self.status.get('p3_inputs') or {}).get('path_cal'),
+                           (self.status.get('filament_encoder p3') or {}).get('position') if self.page == 'pcal' else None,
+                           self.fw_stage, self.fw_msg, self.fw_busy, sorted(self.fw_info.items()), self.fw_disc_top,
+                           (int(time.monotonic() - self.fw_t0), self.fw_log_tail()) if self.page == 'fw' and self.fw_busy else None],
+                          sort_keys=True, default=str)
+    def loop(self):
+        t0 = time.monotonic()
+        key = None
+        next_cal = 0.
+        while True:
+            self.poll()
+            self.fw_tick()
+            if not self.cal_checked and self.fw_stage is None and time.monotonic() >= next_cal:
+                next_cal = time.monotonic() + 2.
+                self.check_calibration()
+            self.flash = int((time.monotonic() - t0) / 0.5) % 2 == 0
+            k = self.view_key()
+            if k != key:
+                self.show(self.draw())
+                key = k
+            time.sleep(0.1)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--moonraker', default='http://127.0.0.1:7125')
+    ap.add_argument('--fb', default='/dev/fb0')
+    ap.add_argument('--actions', action='store_true', default=os.environ.get('P3_SCREEN_ACTIONS') == '1',
+                    help='allow homing / unloading from the screen')
+    ap.add_argument('--once', metavar='PNG', help='draw one frame into a PNG and exit (no framebuffer)')
+    a = ap.parse_args()
+    s = Screen(Moonraker(a.moonraker), None if a.once else a.fb, a.actions)
+    if a.once:
+        s.poll(); s.draw().save(a.once); return
+    s.loop()
+
+if __name__ == '__main__':
+    main()

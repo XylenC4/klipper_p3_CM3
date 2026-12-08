@@ -1,0 +1,14 @@
+[Unit]
+Description=P3: rebuild and flash the MCU firmware when the host Klipper changed
+# at boot and when started by p3-klipper-fw.path: builds, waits until Klipper reaches the MCU (the safe
+# bootloader entry is requested through the running firmware), then flashes (Klipper is stopped and
+# blocked meanwhile by p3-mcu)
+After=moonraker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/p3-klipper-fw auto
+TimeoutStartSec=1200
+
+[Install]
+WantedBy=multi-user.target

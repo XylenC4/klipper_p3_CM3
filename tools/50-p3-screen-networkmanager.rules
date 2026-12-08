@@ -1,0 +1,8 @@
+// P3 screen (p3-screen.service runs as pi without a login session): allow user pi to scan and connect
+// WiFi networks with NetworkManager from the screen's WiFi page. Installed by install.sh to
+// /etc/polkit-1/rules.d/.
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 && subject.user == "pi") {
+        return polkit.Result.YES;
+    }
+});

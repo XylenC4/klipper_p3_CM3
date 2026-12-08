@@ -1,0 +1,15 @@
+# --- P3 control board (appended by tools/install.sh) ---
+# MCU serial link: PL011 UART0 on GPIO36/37 (ALT2) -> /dev/ttyAMA0 (= /dev/serial0).
+# The CM3 has no Bluetooth, disable-bt only keeps UART0 off the BT pins.
+enable_uart=1
+dtoverlay=disable-bt
+dtoverlay=uart0,txd0_pin=36,rxd0_pin=37,pin_func=6
+# Board pins at power-up:
+gpio=41=op,dh
+gpio=42=op,dh
+gpio=35=op,dl
+gpio=30=op,dl
+# BOOT0 low = MCU starts its firmware; NRST (45) stays an input (open-drain, pulled up on the MCU side)
+gpio=43=op,dl
+gpio=45=ip
+# --- end P3 control board ---

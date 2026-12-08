@@ -1,0 +1,13 @@
+[Unit]
+Description=P3: watch the host Klipper checkout for updates (e.g. from Moonraker)
+
+[Path]
+# the branch ref changes on every git pull / Moonraker update
+PathChanged=/home/pi/klipper/.git/refs/heads/master
+PathChanged=/home/pi/klipper/.git/packed-refs
+# new MCU patches from a plugin update (tools/install.sh copies them here)
+PathChanged=/usr/local/share/p3/klipper-patches
+Unit=p3-klipper-fw.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,121 @@
+#!/bin/bash
+# Keep the P3 MCU firmware in step with the host's Klipper, across Klipper updates.
+#
+# The host Klipper (~pi/klipper) stays plain upstream, so Moonraker can update it as usual. The MCU firmware
+# is built in a separate tree (~pi/klipper-p3) from EXACTLY the host's Klipper commit plus the P3 MCU patches
+# (STM32F411 support, P3 board support; from the Klipper fork branch p3-mcu), so host and MCU always match.
+# The host modules (klippy/extras/*.py of this repository) are symlinked into the host Klipper and hidden
+# from its git (.git/info/exclude), so Moonraker still sees a clean upstream tree.
+# Nothing is rebased by hand: every build starts again from the host commit and applies the patches.
+#
+#   p3-klipper-fw status        host commit, last built / flashed firmware
+#   p3-klipper-fw build         build the firmware for the current host commit
+#   p3-klipper-fw flash         build if needed, then flash it with p3-mcu (stops/starts klipper)
+#   p3-klipper-fw auto          build + flash only if the host commit or the patches changed (systemd units)
+#   p3-klipper-fw link          (re)link the host modules from the plugin repository into the host Klipper
+#
+# Env: P3_HOST_KLIPPER (default /home/pi/klipper), P3_FW_TREE (default /home/pi/klipper-p3),
+#      P3_PATCHES (default /usr/local/share/p3/klipper-patches), P3_STATE (default /var/lib/p3-mcu),
+#      P3_PLUGIN (default: the path in /usr/local/share/p3/plugin-path, written by tools/install.sh)
+set -euo pipefail
+
+HOST=${P3_HOST_KLIPPER:-/home/pi/klipper}
+SRC=${P3_FW_TREE:-/home/pi/klipper-p3}
+PATCHES=${P3_PATCHES:-/usr/local/share/p3/klipper-patches}
+STATE=${P3_STATE:-/var/lib/p3-mcu}
+P3MCU=${P3_MCU_TOOL:-p3-mcu}
+
+die() { echo "p3-klipper-fw: $*" >&2; exit 1; }
+log() { echo "p3-klipper-fw: $*" >&2; }
+
+[ -d "$HOST/.git" ] || die "no Klipper git tree at $HOST"
+OWNER=$(stat -c %U "$HOST")
+as_owner() { if [ "$(id -un)" = "$OWNER" ]; then "$@"; else runuser -u "$OWNER" -- "$@"; fi; }
+
+# fixed identity for the throw-away firmware tree (git am needs one, the CM3 user may have none)
+G=(git -c user.name=p3 -c user.email=p3@localhost)
+host_rev() { git -c safe.directory="$HOST" -C "$HOST" rev-parse HEAD; }
+patch_sum() { cat "$PATCHES"/*.patch | sha256sum | cut -c1-16; }
+want_id() { echo "$(host_rev)+$(patch_sum)"; }
+state() { cat "$STATE/$1" 2>/dev/null || echo "-"; }
+put_state() { mkdir -p "$STATE"; echo "$2" > "$STATE/$1"; }
+
+link_host_extras() {
+    # host modules of the plugin repository are linked into the host Klipper and hidden from git there, so
+    # Moonraker still sees a clean upstream tree
+    local f n plugin
+    plugin=${P3_PLUGIN:-$(cat /usr/local/share/p3/plugin-path 2>/dev/null || true)}
+    [ -n "$plugin" ] && [ -d "$plugin/klippy/extras" ] || { log "no plugin repository known: host modules not linked"; return 0; }
+    for f in "$plugin"/klippy/extras/*.py; do
+        [ -f "$f" ] || continue
+        n=klippy/extras/$(basename "$f")
+        if [ ! -e "$HOST/$n" ] || [ -L "$HOST/$n" ]; then
+            as_owner ln -sfn "$f" "$HOST/$n"
+            grep -qxF "$n" "$HOST/.git/info/exclude" 2>/dev/null || as_owner sh -c "echo '$n' >> '$HOST/.git/info/exclude'"
+        fi
+    done
+}
+
+build() {
+    ls "$PATCHES"/*.patch >/dev/null 2>&1 || die "no patches in $PATCHES"
+    local rev; rev=$(host_rev)
+    [ -d "$SRC/.git" ] || as_owner "${G[@]}" clone -q --no-checkout "$HOST" "$SRC"
+    log "building for host Klipper $(git -c safe.directory="$HOST" -C "$HOST" log -1 --format='%h %cs %s' HEAD)"
+    as_owner "${G[@]}" -C "$SRC" fetch -q "$HOST" HEAD
+    as_owner "${G[@]}" -C "$SRC" am --abort >/dev/null 2>&1 || true
+    as_owner "${G[@]}" -C "$SRC" checkout -q -f -B p3-firmware FETCH_HEAD
+    as_owner "${G[@]}" -C "$SRC" clean -q -fdx -e out
+    if ! as_owner "${G[@]}" -C "$SRC" am -q "$PATCHES"/*.patch; then
+        as_owner "${G[@]}" -C "$SRC" am --abort >/dev/null 2>&1 || true
+        die "the P3 patches do not apply to Klipper $rev; the MCU keeps its current firmware. Update the patches (README: Klipper port)."
+    fi
+    as_owner cp "$SRC/.config.p3" "$SRC/.config"
+    as_owner make -C "$SRC" -s olddefconfig >/dev/null
+    as_owner make -C "$SRC" -s -j"$(nproc)" >/dev/null
+    [ -f "$SRC/out/klipper.bin" ] || die "build failed"
+    put_state built.id "$(want_id)"
+    put_state built.sha256 "$(sha256sum "$SRC/out/klipper.bin" | cut -d' ' -f1)"
+    link_host_extras
+    log "built $SRC/out/klipper.bin ($(stat -c %s "$SRC/out/klipper.bin") bytes)"
+}
+
+flash() {
+    [ "$(id -u)" = 0 ] || die "flash needs root (sudo)"
+    [ "$(state built.id)" = "$(want_id)" ] && [ -f "$SRC/out/klipper.bin" ] || build
+    "$P3MCU" flash "$SRC/out/klipper.bin" --stop-klipper
+    put_state flashed.sha256 "$(sha256sum "$SRC/out/klipper.bin" | cut -d' ' -f1)"
+    put_state flashed.id "$(want_id)"
+}
+
+# one build / flash at a time (the automatic update and the screen setup may both start one)
+case ${1:-status} in build|flash|auto)
+    exec 9>/run/p3-klipper-fw.lock
+    flock -n 9 || { log "another build/flash is running: waiting"; flock 9; } ;;
+esac
+case ${1:-status} in
+    status)
+        echo "host Klipper : $(git -c safe.directory="$HOST" -C "$HOST" log -1 --format='%h %cs %s' HEAD)"
+        echo "patches      : $(ls "$PATCHES"/*.patch 2>/dev/null | wc -l) ($(patch_sum 2>/dev/null))"
+        echo "wanted       : $(want_id)"
+        echo "built        : $(state built.id)"
+        echo "flashed      : $(state flashed.id)"
+        [ "$(state flashed.id)" = "$(want_id)" ] && echo "MCU firmware matches the host Klipper" || echo "MCU firmware is OUT OF DATE: sudo p3-klipper-fw flash"
+        ;;
+    build) build ;;
+    flash) flash ;;
+    link) link_host_extras ;;
+    auto)
+        if [ "$(state flashed.id)" = "$(want_id)" ]; then log "MCU firmware up to date"; exit 0; fi
+        # build first (Klipper keeps running), then wait until Klipper talks to the MCU again: the safe
+        # bootloader entry (no reset, CM3 supply kept) is only used when the running firmware reports it
+        # (e.g. after a Moonraker update Klipper is restarted meanwhile; at boot it starts in parallel)
+        [ "$(state built.id)" = "$(want_id)" ] && [ -f "$SRC/out/klipper.bin" ] || build
+        waited=0
+        until curl -s -m 5 "${P3MCU_MOONRAKER:-http://127.0.0.1:7125}/printer/objects/query?mcu" 2>/dev/null |
+                grep -q '"P3_ROM_BOOTLOADER"'; do
+            [ "$waited" -ge "${P3_FW_WAIT:-300}" ] && die "Klipper/MCU not reachable within ${P3_FW_WAIT:-300} s: firmware built, not flashed (sudo p3-klipper-fw flash)"
+            sleep 5; waited=$((waited + 5))
+        done
+        flash ;;
+    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

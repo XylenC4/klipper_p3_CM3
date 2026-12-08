@@ -1,0 +1,602 @@
+#!/bin/bash
+# Flash / reset the P3's STM32F411 from the CM3.
+#
+# Hardware path:
+#   /dev/ttyAMA0  PL011 UART0 on GPIO36/37 (ALT2)  <->  MCU USART2 PD5/PD6   (/dev/serial0)
+#   BCM43 -> MCU BOOT0 (high = ROM bootloader), BCM45 -> MCU NRST (low = reset)
+# The STM32's ROM bootloader (ST AN3155, 115200 8E1) lives in system memory and cannot be overwritten,
+# so a failed or interrupted flash is always recoverable with "p3-mcu flash".
+#
+# POWER LIMIT: in the ROM bootloader the MCU no longer drives its power enables by itself (PD2/PE12 drop,
+# PB6/PB7 become bootloader pins), and PB7 switches the CM3's supply. Every entry used here keeps PB7 driven
+# high: Klipper locks it (GPIO LCKR) before jumping to the bootloader, the original firmware is followed by a
+# small RAM stub (tools/romstub) that does the same. Only --boot0 (reset into the bootloader) lets PB7 float,
+# so the CM3 may switch off. The new firmware must switch the power enables on at start (Klipper:
+# CONFIG_INITIAL_PINS), otherwise the P3 switches off after the flash.
+#
+#   p3-mcu pins                 set the board pins (rpi_alive, backlight, USB hub, BOOT0 low)
+#   p3-mcu reset                reset the MCU into its firmware
+#   p3-mcu info                 enter the ROM bootloader, print chip info, restart the firmware
+#   p3-mcu flash FILE           check FILE, write it (only its own size), verify, restart
+#   p3-mcu bootloader           leave the MCU in the ROM bootloader (for other tools)
+#   p3-mcu backup [--backup DIR] read the whole MCU flash (twice, compared) to /var/lib/p3-mcu/original and
+#                               DIR (default: a USB stick if one is plugged in)
+#   p3-mcu backup-usb           copy the newest backup from /var/lib/p3-mcu/original to a USB stick, verified
+#   p3-mcu restore [FILE]       write back a backup (default: the newest in /var/lib/p3-mcu/original, its
+#                               .sha256 checked); the whole 512 KB, verified; Klipper stays off afterwards
+#   p3-mcu detect [--hold]      "klipper", "original <version> <baud> <serial>" or "unknown"; --hold keeps
+#                               Klipper stopped while the original firmware runs (screen setup)
+#   p3-mcu release              let Klipper run again after detect --hold / --keep-klipper-off
+#
+# ORIGINAL FIRMWARE (first installation): if the MCU still runs its original firmware (it answers the
+# version request GET 0500 on the serial line), "flash" first backs it up: the original firmware is asked
+# to jump into the ROM bootloader (POST 0503; it resets all GPIOs there, so PB7 floats), and within a
+# fraction of a second a small RAM stub (romstub.bin, see romstub/) is loaded and started through the
+# bootloader; it drives PB7/PB6 high, locks them and re-enters the bootloader without a reset. With the CM3
+# powered again the whole flash is read twice and compared, the vector table is checked, and only then the
+# new image is written. The backup goes to a USB stick (mounted automatically; --backup DIR to choose) and
+# to /var/lib/p3-mcu/original/. No USB stick: refused (--no-backup to skip, not recommended).
+#
+# BOOTLOADER ENTRY: PB7 is the CM3's supply enable. With BOOT0 + reset (the old way) PB7 floats in the
+# bootloader and the CM3 supply sags (eMMC lost 3 times on 2026-11-29). Firmware with the P3 patch for it
+# (MCU constant P3_ROM_BOOTLOADER, read from Moonraker) instead takes Klipper's serial bootloader request,
+# locks PB6/PB7 high and jumps into the ROM bootloader without a reset, so the CM3 stays powered. That is
+# the default; it is refused if the running firmware does not report the constant. --boot0 forces the old
+# way (risk: CM3 supply). If a write fails in the new mode, the MCU is left in the ROM bootloader with PB7
+# still locked (a reset would start a half-written image): retry with --in-bootloader.
+#
+# ROOT FILESYSTEM FROZEN: for flash/info the script first copies itself, bash, the tools it needs during the
+# bootloader window and the image to /dev/shm and runs from there; after Klipper is stopped it syncs and
+# freezes / (fsfreeze: all data on the eMMC, further writes wait) until the MCU runs its firmware again. A
+# watchdog thaws it after 120 s at the latest. If the eMMC does not answer afterwards the CM3 is rebooted
+# (sysrq). P3MCU_FREEZE=0 disables freeze and RAM copy.
+#
+# Options: --port DEV (default /dev/ttyAMA0)  --force (skip the image check)  --stop-klipper
+#          --boot0 (enter via BOOT0 + reset: PB7 floats)  --in-bootloader (MCU already in the ROM bootloader)
+#          --long (allow images above MAX_KB: longer bootloader window, the P3 may switch off)
+#          --backup DIR (where the original firmware backup goes)  --no-backup
+#          --keep-klipper-off (leave Klipper stopped afterwards, for the screen setup)
+# Env:     P3MCU_DRYRUN=1 (print GPIO/stm32flash calls only)
+set -euo pipefail
+
+PORT=/dev/ttyAMA0
+BAUD=115200
+BOOT0=43
+NRST=45
+RPI_ALIVE=41
+BACKLIGHT=42
+HUB_NENABLE=35
+SERIAL1_SEL=30
+FLASH_BASE=0x08000000
+FLASH_SIZE=524288                  # STM32F411xE: 512 KB
+RAM_LO=$((0x20000000)); RAM_HI=$((0x20020000))
+MAX_KB=64                          # ~6 s write + ~6 s verify at 115200 8E1
+DRY=${P3MCU_DRYRUN:-0}
+FORCE=0; LONG=0; STOP_KLIPPER=0; KLIPPER_WAS_ACTIVE=0; KLIPPER_ENABLED=0; KLIPPER_MASKED=0; ENTRY=request
+BACKUP_DIR=; NO_BACKUP=0; ORIG_VERSION=; ORIG_SERIAL=; SKIP_TRAP_START=0; HOLD=0; KEEP_OFF=0
+STUB=${P3MCU_STUB:-/usr/local/share/p3/romstub.bin}
+STUB_ADDR=0x20003000               # above the ROM bootloader's 12 KB of RAM
+ORIG_BAUDS="115200 38400"          # the original firmware's ASCII protocol (8N1): 115200 after a cold start;
+ORIG_BAUD=115200                   # after a warm MCU reset its clock (and so the line) runs at a third: 38400
+KEEP_DIR=${P3MCU_KEEP:-/var/lib/p3-mcu/original}
+WRITING=${P3MCU_WRITING:-/var/lib/p3-mcu/writing}    # exists while a write runs: an interrupted write must not be reset into
+READ_CHUNK=65536                   # flash read in pieces, each retried (a single serial error is not fatal)
+TRIES=3
+MOONRAKER=${P3MCU_MOONRAKER:-http://127.0.0.1:7125}
+FREEZE=${P3MCU_FREEZE:-1}
+FREEZE_MAX=120
+RAM_BINS=(bash stm32flash pinctrl raspi-gpio sleep date dd fsfreeze cmp od mkdir stat cat rm)   # all used while / is frozen
+PYTHON=${P3MCU_PYTHON:-/home/pi/klippy-env/bin/python}   # pyserial: 250000 baud is no standard stty rate
+KLIPPER_BAUD=250000
+
+LOGFILE=${P3MCU_LOG:-/run/p3-mcu.log}   # timestamped log of every run (RAM, survives a lost ssh session)
+PLOG=${P3MCU_PLOG:-/var/lib/p3-mcu/p3-mcu.log}   # persistent copy (the journal and /run are lost at a reboot)
+PLOG_HELD=()                                      # lines logged while / is frozen, written after the thaw
+_plog() {
+    [ "$DRY" = 1 ] && return 0
+    if [ "${FROZEN:-0}" = 1 ]; then PLOG_HELD+=("$1"); return 0; fi
+    {
+        mkdir -p "${PLOG%/*}"
+        [ "$(stat -c %s "$PLOG" 2>/dev/null || echo 0)" -gt 524288 ] && mv -f "$PLOG" "$PLOG.old"
+        [ ${#PLOG_HELD[@]} -gt 0 ] && printf '%s\n' "${PLOG_HELD[@]}" >> "$PLOG"
+        PLOG_HELD=()
+        echo "$1" >> "$PLOG"
+    } 2>/dev/null || true
+}
+_log() {
+    echo "p3-mcu: $*" >&2
+    { echo "$(date +%T) $*" >> "$LOGFILE"; } 2>/dev/null || true
+    _plog "$(date '+%F %T') [$$ ${cmd:-}] $*"
+}
+die() { _log "$*"; exit 1; }
+log() { _log "$*"; }
+run() { if [ "$DRY" = 1 ]; then echo "[dry] $*" >&2; else "$@"; fi; }
+
+# ---- GPIO: pinctrl (Raspberry Pi OS bookworm and later) or raspi-gpio (bullseye); same syntax ----
+GPIO_TOOL=
+for t in pinctrl raspi-gpio; do command -v $t >/dev/null 2>&1 && { GPIO_TOOL=$t; break; }; done
+gpio() { [ -n "$GPIO_TOOL" ] || [ "$DRY" = 1 ] || die "need pinctrl or raspi-gpio (apt install raspi-utils / raspi-gpio)"; run ${GPIO_TOOL:-pinctrl} set "$@"; }
+pause() { [ "$DRY" = 1 ] || sleep "$1"; }
+
+boot0()  { gpio $BOOT0 op "$1"; }                      # dh = bootloader, dl = firmware
+# NRST is open-drain on the MCU side (internal pull-up, also pulled by the MCU's own resets):
+# pull it low to reset, then release it as an input instead of driving it high.
+pulse_reset() { gpio $NRST op dl; pause 0.1; gpio $NRST ip; pause 0.2; }
+
+boot0_bootloader() { boot0 dh; pause 0.05; pulse_reset; }
+# does the running firmware keep the CM3 powered in the bootloader? (asked before Klipper is stopped)
+mcu_has_safe_entry() {
+    [ "$DRY" = 1 ] && return 0
+    curl -s -m 5 "$MOONRAKER/printer/objects/query?mcu" 2>/dev/null | grep -q '"P3_ROM_BOOTLOADER"'
+}
+request_bootloader() {    # runs before the root filesystem is frozen (Python from disk)
+    [ "$DRY" = 1 ] && { echo "[dry] request bootloader on $PORT" >&2; return 0; }
+    "$PYTHON" -c 'import serial, sys
+s = serial.Serial(sys.argv[1], int(sys.argv[2]))
+s.write(b" \x1c Request Serial Bootloader!! ~"); s.flush(); s.close()' "$PORT" "$KLIPPER_BAUD" ||
+        die "could not send the bootloader request on $PORT"
+    pause 0.3
+}
+# ---- original firmware (first installation) ----
+orig_request() {          # orig_request METHOD RESOURCE: one REST request, prints the reply's value (or fails)
+    [ "$DRY" = 1 ] && { echo "[dry]"; return 0; }
+    "$PYTHON" - "$PORT" "$ORIG_BAUD" "$1" "$2" <<'PYEOF'
+import serial, sys, time
+port, baud, method, res = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+s = serial.Serial(port, baud, timeout=0.1)
+s.write(b"\n"); s.flush(); time.sleep(0.15)          # end whatever sits in the firmware's line buffer
+s.reset_input_buffer()
+uid = "5%s" % method
+s.write(("1,0,%s,%s,%s\n" % (uid, method, res)).encode()); s.flush()
+want = "1,1,%s,%s," % (uid, method); buf = b""; end = time.time() + 2.0
+while time.time() < end:
+    buf += s.read(256)
+    for line in buf.decode("ascii", "replace").splitlines():
+        if line.startswith(want):
+            parts = line.strip().split(",")
+            if parts[4] != "00c8":
+                sys.exit(2)
+            print(",".join(parts[5:])); sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+detect_original() {       # the original firmware answers GET 0500 (version) on the serial line
+    local b
+    for b in $ORIG_BAUDS; do
+        ORIG_BAUD=$b
+        ORIG_VERSION=$(orig_request 0 0500 2>/dev/null) && [ -n "$ORIG_VERSION" ] || continue
+        ORIG_SERIAL=$(orig_request 0 0504 2>/dev/null || true)
+        log "original firmware answers at $ORIG_BAUD baud"
+        return 0
+    done
+    ORIG_VERSION=
+    return 1
+}
+probe_bootloader() {      # is the MCU in the ROM bootloader? (0x7F -> ACK, or NACK when already synced)
+    [ "$DRY" = 1 ] && return 1
+    "$PYTHON" - "$PORT" <<'PYEOF'
+import serial, sys
+s = serial.Serial(sys.argv[1], 115200, parity=serial.PARITY_EVEN, timeout=0.3)
+# a bootloader left in the middle of a command takes the first bytes as that command's data: try a few times
+for _ in range(4):
+    s.reset_input_buffer(); s.write(b"\x7f"); s.flush(); r = s.read(1)
+    if r in (b"\x79", b"\x1f"):
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+find_backup_dir() {       # a writable directory on a USB stick (mounted here if needed); "optional": no die
+    local optional=${1:-}
+    [ -n "$BACKUP_DIR" ] && { mkdir -p "$BACKUP_DIR" && [ -w "$BACKUP_DIR" ] || die "$BACKUP_DIR not writable"; return 0; }
+    [ "$DRY" = 1 ] && { BACKUP_DIR=/tmp/p3-mcu-backup-dry; return 0; }
+    local dev mnt
+    for dev in $(lsblk -rpno NAME,TRAN,TYPE | awk '$2 == "usb" && $3 == "disk" {print $1}'); do
+        for part in $(lsblk -rpno NAME,TYPE "$dev" | awk '$2 == "part" {print $1}') "$dev"; do
+            mnt=$(lsblk -rno MOUNTPOINT "$part" | head -1)
+            if [ -z "$mnt" ]; then
+                mnt=/mnt/p3-mcu-usb; mkdir -p "$mnt"
+                mount "$part" "$mnt" 2>/dev/null || continue
+                USB_MOUNTED=$mnt
+            fi
+            if mkdir -p "$mnt/p3-mcu-backup" 2>/dev/null && touch "$mnt/p3-mcu-backup/.w" 2>/dev/null; then
+                rm -f "$mnt/p3-mcu-backup/.w"; BACKUP_DIR=$mnt/p3-mcu-backup; log "backup target: $part ($BACKUP_DIR)"; return 0
+            fi
+            [ -n "${USB_MOUNTED:-}" ] && { umount "$USB_MOUNTED" 2>/dev/null; USB_MOUNTED=; }
+        done
+    done
+    [ -n "$optional" ] && return 1
+    restart_klipper
+    [ -n "$ORIG_VERSION" ] || die "no USB stick found: plug one in (FAT32)"
+    die "the MCU runs its original firmware ($ORIG_VERSION): insert a USB stick for its backup (FAT/exFAT/ext4), or --backup DIR, or --no-backup (not recommended)"
+}
+enter_original() {        # POST 0503, then within a fraction of a second the stub: PB7 high again
+    [ -f "$STUB_RAM" ] || die "romstub.bin missing ($STUB): run tools/install.sh"
+    log "original firmware $ORIG_VERSION: asking it to jump into the ROM bootloader (PB7 floats until the stub runs)"
+    sync
+    orig_request 1 0503 >/dev/null || die "the original firmware did not accept the bootloader request (POST 0503)"
+    pause 0.15                                           # the firmware jumps 100 ms after its reply
+    run "${STM[@]}" -w "$STUB_RAM" -S $STUB_ADDR -g $STUB_ADDR "$PORT" >/dev/null ||
+        die "could not start the RAM stub through the ROM bootloader (the MCU stays in the ROM bootloader; back to the original firmware: sudo p3-mcu reset, then press the P3's power button if it switched off)"
+    pause 0.1
+    log "RAM stub ran: PB7/PB6 locked high, back in the ROM bootloader"
+}
+backup_dir_ram() { echo "${P3MCU_RAM:-/tmp}/backup"; }
+read_flash() {            # read_flash FILE: whole flash in READ_CHUNK pieces, each tried up to TRIES times
+    local out=$1 off=0 n part
+    : > "$out"
+    while [ $off -lt $FLASH_SIZE ]; do
+        part=$out.part
+        for ((n = 1; n <= TRIES; n++)); do
+            stm -r "$part" -S $((FLASH_BASE + off)):$READ_CHUNK >/dev/null 2>&1 &&
+                [ "$(stat -c %s "$part" 2>/dev/null || echo 0)" = $READ_CHUNK ] && break
+            [ "$n" = $TRIES ] && { log "read at $(printf 0x%08x $((FLASH_BASE + off))) failed $TRIES times"; return 1; }
+            log "read at $(printf 0x%08x $((FLASH_BASE + off))) failed, retrying ($n/$TRIES)"
+            pause 0.5
+        done
+        cat "$part" >> "$out"; rm -f "$part"
+        off=$((off + READ_CHUNK))
+    done
+    return 0
+}
+read_backup() {           # whole flash twice to RAM, compared, vector table checked
+    local d a b sp pc
+    d=$(backup_dir_ram); a=$d/flash_a.bin; b=$d/flash_b.bin
+    log "reading the MCU flash (512 KB, twice; about 2 minutes)"
+    read_flash "$a" || die "flash read failed"
+    log "first read done, reading again to compare"
+    read_flash "$b" || die "second flash read failed"
+    [ "$DRY" = 1 ] && { BACKUP_FILE=$a; return 0; }
+    cmp -s "$a" "$b" || die "the two flash reads differ: nothing written; the MCU stays in the ROM bootloader with PB7 locked: retry with p3-mcu backup --in-bootloader, or back to the original firmware with sudo p3-mcu reset"
+    [ "$(stat -c %s "$a")" = "$FLASH_SIZE" ] || die "flash read has the wrong size"
+    read -r sp pc < <(od -An -tu4 -N8 "$a")
+    [ "$sp" -gt $RAM_LO ] && [ "$sp" -le $RAM_HI ] && [ "$pc" -ge $((FLASH_BASE)) ] && [ "$pc" -lt $((FLASH_BASE + FLASH_SIZE)) ] ||
+        die "flash read does not start with a vector table: nothing written"
+    BACKUP_FILE=$a
+    log "flash read twice, identical, vector table ok"
+}
+backup_on_usb() {         # a backup of the original firmware was already copied to a USB stick (backup-usb)
+    local m
+    m=$(ls -t "$KEEP_DIR"/*.usb-ok 2>/dev/null | head -1 || true)
+    [ -n "$m" ] || return 1
+    log "the original firmware is already backed up (${m%.usb-ok}, copied to USB): not reading it again"
+    return 0
+}
+backup_to_usb() {         # newest backup in KEEP_DIR -> USB stick, verified, marked
+    local f n dir
+    f=$(ls -t "$KEEP_DIR"/*.bin 2>/dev/null | head -1 || true)
+    [ -n "$f" ] || die "no backup in $KEEP_DIR (p3-mcu backup first)"
+    find_backup_dir
+    n=${f##*/}; n=${n%.bin}
+    log "copying $n to $BACKUP_DIR"
+    cp "$KEEP_DIR/$n.bin" "$KEEP_DIR/$n.bin.sha256" "$BACKUP_DIR/"
+    [ -f "$KEEP_DIR/$n.txt" ] && cp "$KEEP_DIR/$n.txt" "$BACKUP_DIR/"
+    sync
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true       # verify what is on the stick, not the cache
+    (cd "$BACKUP_DIR" && sha256sum -c --quiet "$n.bin.sha256") || die "the copy on the USB stick does not verify"
+    [ -n "${USB_MOUNTED:-}" ] && umount "$USB_MOUNTED" 2>/dev/null && USB_MOUNTED=
+    touch "$KEEP_DIR/$n.usb-ok"
+    log "backup copied to the USB stick and verified: $n.bin (you can remove the stick)"
+    echo "$n.bin"
+}
+store_backup() {          # after the root filesystem is thawed: USB stick + a copy on the CM3
+    [ -n "${BACKUP_FILE:-}" ] && [ -f "$BACKUP_FILE" ] || return 0
+    local name sum
+    sum=$(sha256sum "$BACKUP_FILE" | cut -d' ' -f1)
+    if [ -n "$ORIG_VERSION" ]; then name=mcu_flash_original_${ORIG_VERSION}; else name=mcu_flash; fi
+    name=${name}_$(date +%Y%m%d-%H%M%S)
+    for dir in "$KEEP_DIR" "$BACKUP_DIR"; do
+        [ -n "$dir" ] || continue
+        mkdir -p "$dir"
+        cp "$BACKUP_FILE" "$dir/$name.bin"
+        echo "$sum  $name.bin" > "$dir/$name.bin.sha256"
+        printf 'MCU flash backup (STM32F411, 512 KB from 0x08000000)\nfirmware version: %s\nserial number: %s\ndate: %s\nsha256: %s\nrestore: p3-mcu flash --force --long FILE (or over SWD: st-flash write FILE 0x08000000)\n' \
+            "${ORIG_VERSION:-?}" "${ORIG_SERIAL:-?}" "$(date -Iseconds)" "$sum" > "$dir/$name.txt"
+    done
+    sync
+    if [ -n "$BACKUP_DIR" ]; then
+        (cd "$BACKUP_DIR" && sha256sum -c --quiet "$name.bin.sha256") && touch "$KEEP_DIR/$name.usb-ok" ||
+            log "the copy on the USB stick does not verify"
+    fi
+    [ -n "${USB_MOUNTED:-}" ] && umount "$USB_MOUNTED" 2>/dev/null && log "USB stick unmounted"
+    log "flash backup: $KEEP_DIR/$name.bin (sha256 ${sum:0:16}...)${BACKUP_DIR:+, copy in $BACKUP_DIR}"
+    # for the screen: already on the USB stick and verified -> its copy step is done
+    [ -f "$KEEP_DIR/$name.usb-ok" ] && echo "usb-ok $name.bin"
+    return 0
+}
+enter_bootloader() {
+    case $ENTRY in
+        original) enter_original ;;
+        request) log "entering the ROM bootloader via the firmware (PB7 stays locked on)"; request_bootloader
+                 if [ "${P3MCU_STUBTEST:-0}" = 1 ]; then     # test hook: the original-firmware stub path on Klipper
+                     run "${STM[@]}" -w "$STUB_RAM" -S $STUB_ADDR -g $STUB_ADDR "$PORT" >/dev/null || die "stub test: load/go failed"
+                     pause 0.1; log "stub test: RAM stub loaded and started, back in the ROM bootloader"
+                 fi ;;
+        boot0)   log "entering the ROM bootloader via BOOT0 + reset (PB7 floats: CM3 supply at risk)"; boot0_bootloader ;;
+        inside)  log "MCU already in the ROM bootloader" ;;
+    esac
+}
+enter_and_freeze() {  # firmware requests need Python from disk: before the freeze; BOOT0 after it
+    if [ "$ENTRY" = request ] || [ "$ENTRY" = original ]; then enter_bootloader; freeze_root; else freeze_root; enter_bootloader; fi
+}
+choose_entry() {      # before check_port stops Klipper
+    [ "$ENTRY" = request ] || return 0
+    mcu_has_safe_entry && return 0
+    # not Klipper with the safe entry: the original firmware? (needs the serial port: Klipper stopped)
+    check_port
+    if ! detect_original && probe_bootloader; then
+        # left in the ROM bootloader by an interrupted step (PB7 still locked by our stub / entry)
+        if [ -f "$WRITING" ] || [ "$cmd" = flash ]; then
+            ENTRY=inside; log "the MCU is in the ROM bootloader: continuing there"; return 0
+        fi
+        log "the MCU is in the ROM bootloader after an interrupted read: back to its firmware"
+        start_firmware; pause 2
+    fi
+    if [ "$ENTRY" = request ] && detect_original; then
+        ENTRY=original
+        log "the MCU runs its original firmware (version $ORIG_VERSION)"
+        if [ "$NO_BACKUP" = 1 ] || [ "$cmd" = backup ] || [ "$cmd" = detect ]; then return 0; fi
+        if backup_on_usb; then NO_BACKUP=1; return 0; fi
+        find_backup_dir
+        return 0
+    fi
+    restart_klipper                                  # stopped for the probe above
+    die "the running MCU firmware does not report P3_ROM_BOOTLOADER (Klipper not ready, or firmware without the P3 bootloader patch): entering the bootloader would leave PB7 (CM3 supply) floating. Use --boot0 to accept that risk, or --in-bootloader if the MCU is already there."
+}
+after_flash() {       # EXIT trap of flash/info
+    local rc=$?
+    if [ "$rc" != 0 ] && [ "$ENTRY" != boot0 ] && [ "${STM_STARTED:-0}" = 1 ]; then
+        thaw_root; check_emmc_or_reboot
+        log "failed: the MCU stays in the ROM bootloader with PB7 locked (CM3 powered); retry with: p3-mcu flash FILE --in-bootloader"
+        [ "$KLIPPER_MASKED" = 1 ] && log "klipper stays blocked meanwhile (runtime mask: gone after a reboot, or systemctl unmask --runtime klipper)"
+        return
+    fi
+    [ "$SKIP_TRAP_START" = 1 ] || { start_firmware; pause 0.5; }
+    thaw_root; check_emmc_or_reboot
+    [ "${WROTE:-0}" = 1 ] && rm -f "$WRITING"
+    store_backup || log "could not store the backup (it is in ${BACKUP_FILE:-?} until the next reboot)"
+    restart_klipper
+    [ -n "${P3MCU_RAM:-}" ] && [ -z "${BACKUP_FILE:-}" ] && rm -rf "$P3MCU_RAM"
+    return 0
+}
+start_firmware()  { boot0 dl; pause 0.05; pulse_reset; }
+
+set_pins() {
+    gpio $RPI_ALIVE op dh        # "host is up" (MCU PE2)
+    gpio $BACKLIGHT op dh        # screen backlight
+    gpio $HUB_NENABLE op dl      # keep the USB hub connected to the CM3
+    gpio $SERIAL1_SEL op dl      # serial1 -> USB-B, not the bootloader path
+    boot0 dl
+    gpio $NRST ip
+}
+
+# ---- RAM copy and frozen root filesystem ----
+ram_stage() {         # ram_stage [IMAGE]: copy everything to /dev/shm (RAM_DIR, RAM_LD)
+    local d=/dev/shm/p3-mcu.$$ b p l
+    rm -rf "$d"; mkdir -p "$d/lib"
+    for b in "${RAM_BINS[@]}"; do
+        p=$(command -v "$b" 2>/dev/null) || continue
+        cp -L "$p" "$d/$b"
+        ldd "$p" 2>/dev/null | awk '$0 !~ /\$/ && $2 == "=>" && $3 ~ /^\// {print $3} $0 !~ /\$/ && $1 ~ /^\// {print $1}' |
+            while read -r l; do [ -e "$d/lib/${l##*/}" ] || cp -L "$l" "$d/lib/"; done || true
+    done
+    RAM_LD=$(ls "$d"/lib/ld-linux*.so* 2>/dev/null | head -1)
+    [ -n "$RAM_LD" ] && [ -x "$d/bash" ] && [ -x "$d/fsfreeze" ] || die "RAM copy in $d incomplete"
+    cp "$0" "$d/p3-mcu"
+    [ -n "${1:-}" ] && cp "$1" "$d/image.bin"
+    RAM_DIR=$d
+}
+if [ -n "${P3MCU_RAM:-}" ]; then      # running from the RAM copy: tools from RAM too
+    ramx() { local b=$1; shift; "$P3MCU_LD" --library-path "$P3MCU_RAM/lib" "$P3MCU_RAM/$b" "$@"; }
+    for _b in stm32flash pinctrl raspi-gpio sleep date dd fsfreeze cmp od mkdir stat cat rm; do
+        [ -e "$P3MCU_RAM/$_b" ] && eval "$_b() { ramx $_b \"\$@\"; }"
+    done
+    unset _b
+fi
+FROZEN=0
+freeze_root() {
+    [ "$DRY" = 1 ] || [ -z "${P3MCU_RAM:-}" ] && return 0
+    sync
+    fsfreeze -f / || die "fsfreeze -f / failed"
+    FROZEN=1
+    "$P3MCU_LD" --library-path "$P3MCU_RAM/lib" "$P3MCU_RAM/bash" -c \
+        "\"$P3MCU_LD\" --library-path \"$P3MCU_RAM/lib\" \"$P3MCU_RAM/sleep\" $FREEZE_MAX;
+         \"$P3MCU_LD\" --library-path \"$P3MCU_RAM/lib\" \"$P3MCU_RAM/fsfreeze\" -u /" </dev/null >/dev/null 2>&1 &
+    WATCHDOG=$!                                                          # watchdog: thaw at the latest then
+    log "root filesystem frozen (max $FREEZE_MAX s)"
+}
+thaw_root() {
+    [ "$FROZEN" = 1 ] || return 0
+    fsfreeze -u / 2>/dev/null; FROZEN=0
+    _plog "$(date '+%F %T') [$$ ${cmd:-}] (lines above held while / was frozen)"
+    pkill -P "$WATCHDOG" 2>/dev/null; kill "$WATCHDOG" 2>/dev/null || true
+    log "root filesystem thawed"
+}
+emmc_ok() {
+    local dev=${P3MCU_ROOTDEV:-}
+    [ -n "$dev" ] && [ -b "$dev" ] || return 0
+    dd if="$dev" of=/dev/null bs=4096 count=1 skip=$((RANDOM * 8)) iflag=direct status=none 2>/dev/null
+}
+check_emmc_or_reboot() {
+    [ "$DRY" = 1 ] || [ -z "${P3MCU_RAM:-}" ] && return 0
+    local i
+    for i in 1 2 3 4 5; do emmc_ok && return 0; pause 1; done
+    log "the eMMC does not answer: syncing and rebooting the CM3 (the MCU runs its firmware)"
+    echo s > /proc/sysrq-trigger; pause 3; echo b > /proc/sysrq-trigger
+}
+
+# ---- serial port ----
+check_port() {
+    [ "$DRY" = 1 ] && return 0
+    [ -e "$PORT" ] || die "$PORT missing: is the UART0 overlay in config.txt (see tools/config-p3.txt)?"
+    if [ "$STOP_KLIPPER" = 1 ]; then
+        # block klipper starts until the flash is over (e.g. Moonraker restarting it after an update while
+        # the automatic firmware update flashes): a runtime mask, removed in restart_klipper (EXIT trap)
+        systemctl is-active -q klipper 2>/dev/null && KLIPPER_WAS_ACTIVE=1
+        systemctl is-enabled -q klipper 2>/dev/null && KLIPPER_ENABLED=1
+        systemctl mask --runtime -q klipper 2>/dev/null && KLIPPER_MASKED=1
+        if [ "$KLIPPER_WAS_ACTIVE" = 1 ]; then log "stopping klipper"; systemctl stop klipper; sleep 1; fi
+    fi
+    if command -v fuser >/dev/null && fuser -s "$PORT" 2>/dev/null; then
+        die "$PORT is in use (klipper? use --stop-klipper): $(fuser "$PORT" 2>&1)"
+    fi
+    return 0
+}
+restart_klipper() {
+    [ "$KEEP_OFF" = 1 ] && { log "klipper stays stopped (--keep-klipper-off)"; return 0; }
+    [ "$KLIPPER_MASKED" = 1 ] && { systemctl unmask --runtime -q klipper 2>/dev/null || true; KLIPPER_MASKED=0; }
+    # (a runtime mask from detect --hold made is-enabled fail before: ask again now)
+    systemctl is-enabled -q klipper 2>/dev/null && KLIPPER_ENABLED=1
+    # start it again if it ran before, or if it is enabled (it may have been asked to start meanwhile)
+    if [ "$KLIPPER_WAS_ACTIVE" = 1 ] || [ "$KLIPPER_ENABLED" = 1 ]; then
+        log "starting klipper"; systemctl start klipper || true
+    fi
+}
+
+STM=(stm32flash -b $BAUD)
+stm() { command -v stm32flash >/dev/null || [ "$DRY" = 1 ] || die "need stm32flash (apt install stm32flash)"; run "${STM[@]}" "$@" "$PORT"; }
+
+# ---- image check ----
+check_image() {
+    local f=$1 size sp pc
+    [ -f "$f" ] || die "$f: no such file"
+    size=$(stat -c %s "$f")
+    [ "$size" -gt 1024 ] && [ "$size" -le $FLASH_SIZE ] || die "$f: size $size not in 1 KB..512 KB"
+    read -r sp pc < <(od -An -tu4 -N8 "$f")
+    if [ "$FORCE" != 1 ]; then
+        [ "$sp" -gt $RAM_LO ] && [ "$sp" -le $RAM_HI ] && [ $((sp & 3)) = 0 ] ||
+            die "$f: initial stack pointer $(printf 0x%08x "$sp") is not in RAM; not an image linked at $FLASH_BASE (--force to override)"
+        [ "$pc" -ge $((FLASH_BASE)) ] && [ "$pc" -lt $((FLASH_BASE + size)) ] && [ $((pc & 1)) = 1 ] ||
+            die "$f: reset vector $(printf 0x%08x "$pc") is not a Thumb address inside the image (built with a bootloader offset? use 'No bootloader'; --force to override)"
+    fi
+    log "$f: $size bytes, SP $(printf 0x%08x "$sp"), reset $(printf 0x%08x "$pc"), sha256 $(sha256sum "$f" | cut -c1-16)..."
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+args=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --port) PORT=$2; shift 2 ;;
+        --long) LONG=1; shift ;;
+        --force) FORCE=1; shift ;;
+        --stop-klipper) STOP_KLIPPER=1; shift ;;
+        --boot0) ENTRY=boot0; shift ;;
+        --in-bootloader) ENTRY=inside; shift ;;
+        --backup) BACKUP_DIR=$2; shift 2 ;;
+        --no-backup) NO_BACKUP=1; shift ;;
+        --hold) HOLD=1; shift ;;
+        --keep-klipper-off) KEEP_OFF=1; shift ;;
+        -h|--help) cmd=help; shift ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+[ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || [ "$cmd" = help ] || [ -z "$cmd" ] || die "run as root (sudo)"
+# a lost terminal (ssh) must not stop a run in the middle of a bootloader session
+[ "$DRY" = 1 ] || trap '' HUP
+# one run at a time on the MCU's serial line (screen, firmware auto-update, manual); the lock (fd 9) is
+# kept across the exec into the RAM copy
+case $cmd in help|""|backup-usb|pins) ;; *)
+    if [ "$DRY" != 1 ] && [ -z "${P3MCU_LOCKED:-}" ]; then
+        exec 9>/run/p3-mcu.lock
+        flock -w 20 9 || die "another p3-mcu run is using the MCU; try again later"
+        export P3MCU_LOCKED=1
+    fi ;;
+esac
+# restore = flash of a whole-flash backup (default: the newest one kept on the CM3), Klipper stays off after
+if [ "$cmd" = restore ]; then
+    if [ ${#args[@]} = 0 ]; then
+        f=$(ls -t "$KEEP_DIR"/*.bin 2>/dev/null | head -1 || true)
+        [ -n "$f" ] || die "no backup of the original firmware in $KEEP_DIR"
+        args=("$f")
+    fi
+    [ ${#args[@]} = 1 ] || die "usage: p3-mcu restore [FILE]"
+    f=${args[0]}
+    [ -f "$f" ] || die "$f: no such file"
+    if [ -f "$f.sha256" ]; then
+        (cd "${f%/*}" && sha256sum -c --quiet "${f##*/}.sha256") || die "$f does not match its .sha256"
+    fi
+    [ "$(stat -c %s "$f")" = "$FLASH_SIZE" ] || die "$f is not a whole-flash backup (512 KB)"
+    log "restoring $f"
+    cmd=flash; FORCE=1; LONG=1; STOP_KLIPPER=1; NO_BACKUP=1; KEEP_OFF=1   # Klipper can not talk to it
+fi
+if [ "$FREEZE" = 1 ] && [ "$DRY" != 1 ] && [ -z "${P3MCU_RAM:-}" ] && { [ "$cmd" = flash ] || [ "$cmd" = info ] || [ "$cmd" = backup ]; }; then
+    img=
+    if [ "$cmd" = flash ]; then [ ${#args[@]} = 1 ] || die "usage: p3-mcu flash FILE"; check_image "${args[0]}"; img=${args[0]}; fi
+    ram_stage "$img"
+    opts=(--port "$PORT"); [ "$LONG" = 1 ] && opts+=(--long); [ "$FORCE" = 1 ] && opts+=(--force)
+    [ "$STOP_KLIPPER" = 1 ] && opts+=(--stop-klipper)
+    case $ENTRY in boot0) opts+=(--boot0) ;; inside) opts+=(--in-bootloader) ;; esac
+    [ -n "$BACKUP_DIR" ] && opts+=(--backup "$BACKUP_DIR"); [ "$NO_BACKUP" = 1 ] && opts+=(--no-backup)
+    [ "$KEEP_OFF" = 1 ] && opts+=(--keep-klipper-off)
+    [ -f "$STUB" ] && cp "$STUB" "$RAM_DIR/romstub.bin"
+    [ -n "$img" ] && opts+=("$RAM_DIR/image.bin")
+    export P3MCU_RAM=$RAM_DIR P3MCU_LD=$RAM_LD P3MCU_ROOTDEV=$(findmnt -no SOURCE / 2>/dev/null || true)
+    log "running from RAM ($RAM_DIR, $(du -sh "$RAM_DIR" | cut -f1))"
+    exec "$RAM_LD" --library-path "$RAM_DIR/lib" "$RAM_DIR/bash" "$RAM_DIR/p3-mcu" "$cmd" "${opts[@]}"
+fi
+
+STUB_RAM=${P3MCU_RAM:+$P3MCU_RAM/romstub.bin}; STUB_RAM=${STUB_RAM:-$STUB}
+case $cmd in
+    pins)  set_pins ;;
+    reset) boot0 dl; pulse_reset; log "MCU reset into its firmware" ;;
+    bootloader) choose_entry; check_port; enter_bootloader; log "MCU is in the ROM bootloader on $PORT; 'p3-mcu reset' to leave" ;;
+    info)
+        choose_entry; check_port; trap after_flash EXIT
+        enter_and_freeze; STM_STARTED=1; stm ;;
+    backup)
+        # whole flash, twice: only with a bootloader entry that keeps PB7 driven (Klipper's safe entry or
+        # the original firmware + RAM stub); never with BOOT0 (PB7 floats for minutes)
+        [ "$ENTRY" != boot0 ] || die "no backup with --boot0: PB7 would float for minutes"
+        choose_entry; check_port; [ -n "$BACKUP_DIR" ] || find_backup_dir optional || true
+        FREEZE_MAX=400; trap after_flash EXIT
+        mkdir -p "$(backup_dir_ram)"                     # before the freeze
+        enter_and_freeze; STM_STARTED=1
+        read_backup ;;
+    flash)
+        [ ${#args[@]} = 1 ] || die "usage: p3-mcu flash FILE"
+        img=${args[0]}
+        check_image "$img"
+        kb=$(( ($(stat -c %s "$img") + 1023) / 1024 ))
+        [ $kb -le $MAX_KB ] || [ "$LONG" = 1 ] ||
+            die "$img is $kb KB (> $MAX_KB KB): the bootloader window would be long enough to switch the P3 off; use --long to accept, or flash over SWD"
+        choose_entry; check_port
+        trap after_flash EXIT
+        [ "$ENTRY" = original ] && FREEZE_MAX=400       # backup read (~2 min) + write, PB7 locked by the stub
+        [ $kb -gt $MAX_KB ] && FREEZE_MAX=$(( 120 + kb * TRIES / 3 ))   # ~0.25 s per KB written + verified, per try
+        mkdir -p "$(backup_dir_ram)" "${WRITING%/*}"     # before the freeze
+        touch "$WRITING"                                 # removed after a verified write (after the thaw)
+        enter_and_freeze; STM_STARTED=1; t0=$(date +%s)
+        [ "$ENTRY" = original ] && [ "$NO_BACKUP" != 1 ] && read_backup
+        log "erasing and writing $img (with read-back verify)"
+        for ((n = 1; n <= TRIES; n++)); do
+            stm -w "$img" -v -S $FLASH_BASE >/dev/null 2>&1 && break
+            [ "$n" = $TRIES ] && die "writing failed $TRIES times"
+            log "write/verify failed, erasing and writing again ($n/$TRIES)"
+            pause 0.5
+        done
+        log "done after $(( $(date +%s) - t0 )) s in the bootloader; restarting the MCU"
+        WROTE=1 ;;
+    detect)
+        # needs the serial port for the original firmware: Klipper is stopped for the probe
+        if mcu_has_safe_entry; then echo klipper; exit 0; fi
+        STOP_KLIPPER=1; check_port
+        if ! detect_original && probe_bootloader; then
+            if [ -f "$WRITING" ]; then           # an update was interrupted: only finishing it is safe
+                log "the MCU is in the ROM bootloader with an interrupted write"
+                echo "bootloader-write"; exit 0
+            fi
+            log "the MCU is in the ROM bootloader after an interrupted read: back to its firmware"
+            start_firmware; pause 2
+        fi
+        if detect_original; then
+            [ "$HOLD" = 1 ] || restart_klipper
+            echo "original $ORIG_VERSION $ORIG_BAUD $ORIG_SERIAL"
+        else
+            restart_klipper; echo unknown
+        fi ;;
+    release)
+        systemctl unmask --runtime -q klipper 2>/dev/null || true
+        systemctl start klipper; log "klipper released" ;;
+    backup-usb) KEEP_OFF=1; backup_to_usb ;;   # no MCU access: Klipper is neither stopped nor started
+    help|"") sed -n '2,/^[^#]/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$cmd' (p3-mcu help)" ;;
+esac
