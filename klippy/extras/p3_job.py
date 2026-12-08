@@ -179,7 +179,7 @@ class P3Job:
                 raise self.printer.command_error("JOB_ADD_SEGMENTS: length must be > 0")
             segs.append([i - 1, length])
         return segs
-    def _check_plan(self):
+    def _check_plan(self, first=True):
         # first joint: the first segment's material from the tip must reach past the outgoing gear when it is
         # cut (the gear holds the piece); later segments: min_segment between joints
         t = self._joint_targets()
@@ -189,7 +189,7 @@ class P3Job:
         for k, (J, nxt) in enumerate(t):
             c = self._target_c(J)
             if prev is None:
-                if c < first_min:
+                if first and c < first_min:
                     return ("first segment too short: %.0f mm of string, at least %.0f (add LEAD or purge)"
                             % (c, first_min))
             elif c - prev < self.min_segment:
@@ -616,7 +616,7 @@ class P3Job:
                 segs.append(s)
         prev_segments = self.segments
         self.segments = segs
-        err = self._check_plan()
+        err = self._check_plan(first=self.state != 'idle')     # idle: LEAD comes with JOB_START
         if err is None and self.state in ACTIVE and self.sp.head > 0.:
             # the next joint must still be ahead of the blade
             nj = self._next_joint()
