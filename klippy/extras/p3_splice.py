@@ -429,6 +429,8 @@ class P3Splice:
             raise gcmd.error("SPLICE_TUNE: A and B must be different inputs")
         if self.session is not None:
             raise gcmd.error("SPLICE_TUNE: a splice tuning waits: SPLICE_TUNE_AGAIN, _FINISH or _ABORT")
+        if inp.lock:
+            raise gcmd.error("SPLICE_TUNE: " + inp.lock)
         p = self._params(gcmd)
         blade = self._geometry('cutter_blade', -20.6)
         min_len = self.outgoing_gear + self.grip - blade

@@ -159,7 +159,13 @@ class P3Cam:
         return offset, resid, None
     cmd_CAM_HOME_help = "Home the selector cam on its index stripe and go to"\
                         " drive 1"
+    def _job_check(self, what):
+        # a print job (p3_job) holds the path: only its own calls (inputs busy) may move the cam
+        inp = self.printer.lookup_object('p3_inputs', None)
+        if inp is not None and inp.lock and not inp.busy:
+            raise self.printer.command_error("%s: %s" % (what, inp.lock))
     def cmd_CAM_HOME(self, gcmd):
+        self._job_check('CAM_HOME')
         # the blade is homed right after the cam; both only with an empty path
         cutter = self.printer.lookup_object('p3_cutter', None)
         if cutter is not None:
@@ -223,6 +229,7 @@ class P3Cam:
                           " CAM_SELECT DRIVE=<n>"
     def cmd_CAM_SELECT(self, gcmd):
         drive = gcmd.get_int('DRIVE', minval=1, maxval=self.drives)
+        self._job_check('CAM_SELECT')
         if not self.homed or not self._motor_enabled():
             self._unhome()
             raise gcmd.error("CAM_SELECT: cam not homed, run CAM_HOME")
@@ -231,6 +238,7 @@ class P3Cam:
                           % (drive, delta))
     cmd_CAM_OFF_help = "Switch the cam motor off (needs CAM_HOME afterwards)"
     def cmd_CAM_OFF(self, gcmd):
+        self._job_check('CAM_OFF')
         self.mstepper.do_enable(False)
         self._unhome()
     def get_status(self, eventtime):

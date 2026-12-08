@@ -35,6 +35,7 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | Path | Content |
 |---|---|
 | `klippy/extras/p3_inputs.py` | filament inputs: presence, homing, parking, unloading, park-length measurement, path calibration (`PATH_CALIBRATE`), continuous drive moves |
+| `klippy/extras/p3_job.py` | print jobs driven by the printer ([klipper_p3_host](https://github.com/XylenC4/klipper_p3_host)): splice plan, preparation, loading, buffer refill with buffer_max references and scale fit, splices per material pair, unload; status object `p3_job` |
 | `klippy/extras/p3_splice.py` | splice tuning wizard (`SPLICE_TUNE`, `_AGAIN`, `_FINISH`, `_FEED`, `_CUT`, `_ABORT`) |
 | `klippy/extras/p3_cutter.py` | cutter: homing, cut through the 90° home window, test commands (continuous motor runs) |
 | `klippy/extras/p3_cam.py` | selector cam homing and drive selection |

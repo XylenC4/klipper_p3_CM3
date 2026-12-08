@@ -1,0 +1,874 @@
+# Print jobs for the P3 filament splicer, driven by the printer (klipper_p3_host)
+#
+# The printer sends a splice plan (segments: input, length in printer filament mm) and its consumed
+# filament length; the P3 produces the spliced string ahead of the printer and keeps its buffer full.
+# The job runs in the background (reactor callback), so JOB_SYNC and the other commands are answered
+# while a splice or a feed runs.
+#
+# Coordinates: along the string, mm from its tip (c), counted by the outgoing drive (p3_splice tracking:
+# head = tip position past the home_1 trigger, joints move with it). The material at the blade has
+# c = head - blade - kerf/2 (where a cut puts the joint). The nozzle sees c = n0 + a * E: E = printer
+# plan position (filament consumed since the start of the print), a = string mm per printer mm (scale),
+# n0 = string at the nozzle when the print starts (lead, e.g. purged while loading). Joint k (between
+# segment k and k+1, cumulative plan length J_k) is cut at c = n0 + a * J_k.
+#
+# Buffer: refilled up to buffer_max whenever its level estimate (last buffer_max reference + drive mm
+# - encoder mm) is refill_margin below the max, so every splice starts with an (almost) full buffer.
+# Each rising buffer_max edge is a reference point (printer E, head): a straight-line fit over these
+# gives the scale a (the encoder is only shown as a second, continuous track).
+#
+# Commands (all answer at once, the work runs in the background):
+#   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
+#   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [NAME=<id>]
+#   JOB_LOADED [NOZZLE=<c>] | [PATH=<encoder to nozzle mm>]   tip loaded, the print starts at E=0
+#   JOB_SYNC E=<consumed mm>                                  printer plan position (also the heartbeat)
+#   JOB_PAUSE / JOB_RESUME                                    hold / allow feeding and splicing
+#   JOB_END                                                   print over: stop producing
+#   JOB_UNLOAD [FORCE=0]                                      retract the string, park the input
+#   JOB_ABORT                                                 stop now (heater off), string stays
+#   JOB_RESET                                                 path cleared by hand: unlock
+#   JOB_SPLICE_SETTINGS FROM=<material> TO=<material> [HEAT] [COMPRESSION] [COOLING]
+#   JOB_STATUS
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import logging, math, re
+from . import p3_inputs
+
+ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending')
+LOCKED = ACTIVE + ('ended', 'aborted', 'error', 'unloading')
+
+class P3Job:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.name = config.get_name()
+        self.scale_default = config.getfloat('scale', 1.0, minval=0.9, maxval=1.1)
+        self.max_scale_dev = config.getfloat('max_scale_deviation', 0.05, above=0., maxval=0.1)
+        # how sure the start scale is (a fitted one from an earlier job: ~0.002) and how exact one buffer
+        # reference is (mm): the fit pulls towards the start scale until the references span enough E
+        self.scale_sigma_default = config.getfloat('scale_sigma', 0.02, above=0.)
+        self.ref_sigma = config.getfloat('reference_sigma', 0.5, above=0.)
+        self.feed_speed = config.getfloat('feed_speed', 15., above=0.)
+        self.refill_speed = config.getfloat('refill_speed', 15., above=0.)
+        self.unload_speed = config.getfloat('unload_speed', 8., above=0., maxval=8.)
+        self.refill_margin = config.getfloat('refill_margin', 20., above=2.)
+        self.max_to_encoder = config.getfloat('max_to_encoder', 1400., above=0.)
+        self.max_fill = config.getfloat('max_fill', 400., above=0.)
+        self.buffer_capacity = config.getfloat('buffer_capacity', 250., above=0.)
+        self.load_out = config.getfloat('load_out', 100., minval=0.)
+        self.min_segment = config.getfloat('min_segment', 80., above=0.)
+        self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
+        self.splice_time_default = config.getfloat('splice_time', 40., above=0.)
+        self.sync_timeout = config.getfloat('sync_timeout', 10., above=0.)
+        self.fit_min_events = config.getint('fit_min_events', 3, minval=2)
+        self.fit_window = config.getint('fit_window', 20, minval=3)
+        self.fit_min_span = config.getfloat('fit_min_span', 150., above=0.)
+        self.outlier = config.getfloat('outlier', 5., above=0.)
+        self.unload_extra = config.getfloat('unload_extra', 300., minval=0.)
+        box = config.getintlist('touch_stop_box', (570, 308, 776, 376), count=4)
+        self.stop_box = tuple(box)
+        self.bar_top = config.getint('touch_bar_top', 384)
+        # splice settings per material pair (algorithm offsets heat / compression / cooling)
+        self.pairs = {}
+        for opt in config.get_prefix_options('pair_'):
+            vals = config.getfloatlist(opt, count=3)
+            self.pairs[opt[len('pair_'):]] = tuple(vals)
+        self.inp = self.sp = self.cutter = self.usage = None
+        self.segments = []              # [[input (0-based), length E]]
+        self.plan_complete = False
+        self._reset_job()
+        self.printer.register_event_handler('klippy:connect', self._connect)
+        self.printer.register_event_handler('klippy:ready', self._ready)
+        self.printer.register_event_handler('p3_touch:event', self._touch)
+        self.timer = self.reactor.register_timer(self._monitor)
+        gcode = self.printer.lookup_object('gcode')
+        for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_PAUSE', 'JOB_RESUME',
+                    'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS'):
+            gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
+    def _connect(self):
+        self.inp = self.printer.lookup_object('p3_inputs')
+        self.sp = self.printer.lookup_object('p3_splice')
+        self.cutter = self.printer.lookup_object('p3_cutter')
+        self.usage = self.printer.lookup_object('p3_usage', None)
+    def _ready(self):
+        self.reactor.update_timer(self.timer, self.reactor.NOW)
+    def _reset_job(self):
+        self.state = 'idle'
+        self.step = ''
+        self.message = ''
+        self.error = ''
+        self.warnings = {}
+        self.job_name = ''
+        self.materials = {}
+        self.lead = 0.
+        self.scale = self.scale_default
+        self.scale0 = self.scale_default
+        self.scale_sigma = self.scale_sigma_default
+        self.n0 = 0.
+        self.loaded = False
+        self.joints_made = 0            # joints cut and spliced
+        self.joint_c = []               # actual string coordinate of every joint made
+        self.cur = None                 # input running through the blade
+        self.paused = False
+        self.end_request = False
+        self.task_running = False
+        self.ref = None                 # buffer level reference {'level', 'head', 'enc'}
+        self.events = []                # buffer_max edges [{'t', 'e', 'f', 'used'}]
+        self.fit = None
+        self.syncs = []                 # [(monotonic, E)]
+        self.last_e = None
+        self.enc_track = []             # [[E, encoder]] (every >= 10 mm of E)
+        self.enc_samples = []           # [(monotonic, encoder)] for the drain rate
+        self.rate = 0.
+        self.starved = False
+        self.splice_times = []
+        self.splice_started = None
+        self.splices = 0
+        self.tip_at_encoder = None
+        self.fill_start = None
+    # stop request from the screen while the job moves something
+    def _touch(self, ev):
+        if self.state not in ACTIVE + ('unloading',) or ev.get('type') != 'press':
+            return
+        x, y = ev['x'], ev['y']
+        b = self.stop_box
+        if (b[0] <= x <= b[2] and b[1] <= y <= b[3]) or y >= self.bar_top:
+            self.inp.stop_request = True
+    # geometry
+    def _geo(self, name, default):
+        return self.sp._geometry(name, default)
+    def _blade_c(self):
+        sp = self.sp
+        return sp.head - self._geo('cutter_blade', -20.6) - sp.kerf / 2.
+    def _buf_max(self):
+        return self._geo('buffer_max_on', 114.)
+    def _buf_min(self):
+        return self._geo('buffer_min_on', 0.)
+    # plan
+    def _joint_targets(self):
+        # [(J_k, input after the joint)] for every joint the known plan has
+        out, J = [], 0.
+        for k in range(len(self.segments) - 1):
+            J += self.segments[k][1]
+            out.append((J, self.segments[k + 1][0]))
+        return out
+    def _plan_total(self):
+        return sum(s[1] for s in self.segments)
+    def _target_c(self, J):
+        return self.n0 + self.scale * J
+    def _next_joint(self):
+        t = self._joint_targets()
+        if self.joints_made < len(t):
+            J, nxt = t[self.joints_made]
+            return self._target_c(J), nxt, J
+        return None
+    def _parse_segments(self, text, n_inputs):
+        segs = []
+        for part in text.split(','):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.match(r'^(\d+):([0-9.]+)$', part)
+            if not m:
+                raise self.printer.command_error("JOB_ADD_SEGMENTS: bad segment '%s' (input:length)" % (part,))
+            i, length = int(m.group(1)), float(m.group(2))
+            if not 1 <= i <= n_inputs:
+                raise self.printer.command_error("JOB_ADD_SEGMENTS: input %d not available (1..%d)"
+                                                 % (i, n_inputs))
+            if length <= 0.:
+                raise self.printer.command_error("JOB_ADD_SEGMENTS: length must be > 0")
+            segs.append([i - 1, length])
+        return segs
+    def _check_plan(self):
+        # first joint: the first segment's material from the tip must reach past the outgoing gear when it is
+        # cut (the gear holds the piece); later segments: min_segment between joints
+        t = self._joint_targets()
+        blade = self._geo('cutter_blade', -20.6)
+        first_min = self.sp.outgoing_gear + self.sp.grip - blade - self.sp.kerf / 2.
+        prev = None
+        for k, (J, nxt) in enumerate(t):
+            c = self._target_c(J)
+            if prev is None:
+                if c < first_min:
+                    return ("first segment too short: %.0f mm of string, at least %.0f (add LEAD or purge)"
+                            % (c, first_min))
+            elif c - prev < self.min_segment:
+                return ("segment %d too short: %.0f mm, at least %.0f" % (k + 1, c - prev, self.min_segment))
+            prev = c
+        return None
+    # material pairs
+    @staticmethod
+    def _mat_key(name):
+        return re.sub(r'[^a-z0-9]', '', (name or 'any').lower()) or 'any'
+    def _pair(self, a, b):
+        ka, kb = self._mat_key(self.materials.get(a)), self._mat_key(self.materials.get(b))
+        for key in ('%s_%s' % (ka, kb), '%s_any' % (ka,), 'any_%s' % (kb,), 'any_any'):
+            if key in self.pairs:
+                return self.pairs[key], key
+        d = self.sp.defaults
+        return (d['heat'], d['compression'], d['cooling']), 'default'
+    def _splice_values(self, a, b):
+        (h, c, k), key = self._pair(a, b)
+        sp = self.sp
+        heat = sp.heat_base + h * sp.step
+        v = self.printer.lookup_object('gcode_macro ' + sp.heat_macro).variables
+        if heat <= 0. or heat > float(v['max_time']):
+            raise self.printer.command_error("splice settings %s: %.1f s of heat outside 0 ... %.1f s"
+                                             % (key, heat, float(v['max_time'])))
+        return (round(heat, 2), round(max(0., sp.comp_base + c * sp.step), 2),
+                round(max(0., sp.cool_base + k * sp.step), 2), key)
+    # printer position
+    def _e_at(self, t):
+        s = self.syncs
+        if not s:
+            return None
+        if t >= s[-1][0]:
+            if t - s[-1][0] > 2.:
+                return None
+            return s[-1][1] + self.rate_e() * (t - s[-1][0])
+        for (t0, e0), (t1, e1) in zip(s[:-1], s[1:]):
+            if t0 <= t <= t1:
+                return e0 + (e1 - e0) * (t - t0) / max(1e-6, t1 - t0)
+        return None
+    def rate_e(self):
+        s = [x for x in self.syncs if x[0] >= self.syncs[-1][0] - 5.] if self.syncs else []
+        if len(s) < 2 or s[-1][0] - s[0][0] < 0.5:
+            return 0.
+        return (s[-1][1] - s[0][1]) / (s[-1][0] - s[0][0])
+    # buffer
+    def _enc(self):
+        return self.inp.encoder.get_position()
+    def _pressed(self, btn):
+        return btn is not None and btn.get_status()['state'] == 'PRESSED'
+    def _level(self):
+        r = self.ref
+        if r is None:
+            return None
+        return r['level'] + (self.sp.head - r['head']) - (self._enc() - r['enc'])
+    def _max_cond(self):
+        # rising buffer_max edge during a feed: remember where (head counted by the move itself, see _feed)
+        btn = self.inp.btn_buffer_max
+        seen = {'rising': not self._pressed(btn)}    # only a real rising edge is a reference
+        def cond():
+            if self._pressed(btn):
+                seen.setdefault('t', self.reactor.monotonic())
+                seen.setdefault('enc', self._enc())
+                return True
+            return False
+        return cond, seen
+    def _feed(self, dist, speed, cond=None):
+        # both drives (the input at the blade and the string), tracked; returns (moved, at)
+        self._check_stop()
+        if dist <= 1e-3:
+            return 0., None
+        self.inp.busy = self.cur + 1
+        return self.sp._sync(dist, speed, cond)
+    def _max_event(self, head0, at, seen, moved=None):
+        # buffer_max rose at head0 + at: new level reference, and a calibration point if the print runs.
+        # Seen only after the move ended (at == moved): the edge was somewhere in the deceleration, not
+        # exact enough: keep the running estimate.
+        if moved is not None and abs(moved) > 1e-6 and at >= moved - 1e-6:
+            return
+        f = head0 + at
+        t = seen.get('t', self.reactor.monotonic())
+        enc = seen.get('enc', self._enc())
+        self.ref = {'level': self._buf_max(), 'head': f, 'enc': enc}
+        if not seen.get('rising'):
+            # buffer_max was still pressed (above its release point): full, but no exact edge
+            return
+        e = self._e_at(t) if self.loaded else None
+        ev = {'t': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False}
+        if e is not None:
+            self._add_event(ev)
+        else:
+            self.events.append(ev)
+        logging.info("p3_job: buffer_max at head %.2f E %s", f, ev['e'])
+    def _add_event(self, ev):
+        if self.fit is not None and abs(ev['f'] - (self.fit['a'] * ev['e'] + self.fit['b'])) > self.outlier:
+            ev['outlier'] = True
+            self.events.append(ev)
+            bad = [x for x in self.events[-3:] if x.get('outlier')]
+            self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
+                ev['f'] - (self.fit['a'] * ev['e'] + self.fit['b']),)
+            if len(bad) >= 3:
+                self.warnings['outlier'] = "3 buffer references in a row off the fit: slip?"
+            return
+        ev['used'] = True
+        self.events.append(ev)
+        self.warnings.pop('outlier', None)
+        self._fit()
+    def _fit(self):
+        pts = [(x['e'], x['f']) for x in self.events if x['used']][-self.fit_window:]
+        if len(pts) < self.fit_min_events or pts[-1][0] - pts[0][0] < self.fit_min_span:
+            return
+        n = len(pts)
+        me = sum(p[0] for p in pts) / n
+        mf = sum(p[1] for p in pts) / n
+        see = sum((p[0] - me) ** 2 for p in pts)
+        if see <= 0.:
+            return
+        # least squares with a prior on the slope (start scale, scale_sigma)
+        k = (self.ref_sigma / self.scale_sigma) ** 2
+        a = (sum((p[0] - me) * (p[1] - mf) for p in pts) + k * self.scale0) / (see + k)
+        b = mf - a * me
+        res = max(abs(p[1] - (a * p[0] + b)) for p in pts)
+        self.fit = {'a': round(a, 5), 'b': round(b, 2), 'n': n, 'residual': round(res, 2)}
+        if abs(a - 1.) > self.max_scale_dev:
+            self.warnings['scale'] = "fitted scale %.4f outside 1 +- %.2f: not used" % (a, self.max_scale_dev)
+            return
+        self.warnings.pop('scale', None)
+        self.scale = a
+    # monitor (0.5 s): drain rate, starvation, heartbeat, encoder track
+    def _monitor(self, eventtime):
+        if self.state in ACTIVE and self.inp is not None and self.inp.encoder is not None:
+            enc = self._enc()
+            self.enc_samples.append((eventtime, enc))
+            self.enc_samples = [s for s in self.enc_samples if s[0] >= eventtime - 5.]
+            s = self.enc_samples
+            self.rate = (s[-1][1] - s[0][1]) / (s[-1][0] - s[0][0]) if s[-1][0] - s[0][0] > 0.5 else 0.
+            self.starved = self.loaded and self._pressed(self.inp.btn_buffer_min)
+            if self.starved:
+                self.warnings['starved'] = "buffer empty: the printer pulls against the P3"
+            else:
+                self.warnings.pop('starved', None)
+            if self.loaded and self.syncs and eventtime - self.syncs[-1][0] > self.sync_timeout:
+                self.warnings['link'] = "no JOB_SYNC for %.0f s" % (eventtime - self.syncs[-1][0],)
+            else:
+                self.warnings.pop('link', None)
+            nj = self._next_joint()
+            if not self.plan_complete and nj is None and self.loaded and self.segments:
+                left = self._target_c(self._plan_total()) - self._blade_c()
+                if left < self.lookahead_warn:
+                    self.warnings['plan'] = "plan ends %.0f mm ahead of the blade: segments needed" % (left,)
+                else:
+                    self.warnings.pop('plan', None)
+            else:
+                self.warnings.pop('plan', None)
+        return eventtime + 0.5
+    # stop
+    def _check_stop(self):
+        if self.inp.stop_request:
+            raise p3_inputs._Stopped("JOB: stopped")
+    def _sleep(self, t):
+        end = self.reactor.monotonic() + t
+        while True:
+            self._check_stop()
+            now = self.reactor.monotonic()
+            if now >= end:
+                return
+            self.reactor.pause(min(end, now + 0.1))
+    def _set(self, step, msg=''):
+        self.step = step
+        self.message = msg
+        self.inp.prompt = 'job: ' + (msg or step)
+        logging.info("p3_job: %s %s", step, msg)
+    def _fail(self, msg):
+        raise self.printer.command_error("JOB: " + msg)
+    # background task
+    def _start_task(self, func):
+        self.task_running = True
+        self.inp.stop_request = False
+        def run(eventtime):
+            try:
+                func()
+            except p3_inputs._Stopped:
+                self.state = 'aborted'
+                self.error = 'stopped at %s' % (self.step,)
+            except self.printer.command_error as e:
+                self.state = 'error'
+                self.error = str(e)
+                logging.info("p3_job: error: %s", e)
+            except Exception as e:
+                logging.exception("p3_job: internal error")
+                self.state = 'error'
+                self.error = 'internal error: %s' % (e,)
+            finally:
+                self.task_running = False
+                self.inp.stop_request = False
+                self.inp.busy = 0
+                self.inp.prompt = ''
+                try:
+                    self.sp._heater_off()
+                    self.sp._fans(False)
+                except Exception:
+                    logging.exception("p3_job: heater off")
+                if self.state in ('ended', 'aborted', 'error'):
+                    self._motors(False)
+                    if self.state != 'ended' or self.sp.head > 0.:
+                        self.inp.lock = "job %s: JOB_UNLOAD (or clear the path by hand, then JOB_RESET)" % (
+                            self.state,)
+                if self.state == 'idle':
+                    self.inp.lock = ''
+                    if self.usage is not None:
+                        self.usage.session_end()
+        self.reactor.register_callback(run)
+    def _motors(self, on):
+        try:
+            self.inp._settle()
+            self.inp.mstepper.do_enable(on)
+            self.inp.out_stepper.do_enable(on)
+        except Exception:
+            logging.exception("p3_job: motors")
+    def _prepare(self):
+        inp, sp = self.inp, self.sp
+        a = self.segments[0][0]
+        self._set('home', 'cam, blade and inputs')
+        if self._pressed(inp.btn_home) or self._pressed(inp.btn_home2):
+            self._fail("filament in the path (home_1/home_2): clear it first")
+        gcode = self.printer.lookup_object('gcode')
+        gcode.run_script_from_command("CAM_HOME")
+        for i in sorted(set(s[0] for s in self.segments)):
+            self._check_stop()
+            if not inp._detected(i):
+                self._fail("input %d has no filament" % (i + 1,))
+            if not inp.inputs[i]['homed']:
+                gcode.run_script_from_command("INPUT_HOME INPUT=%d" % (i + 1,))
+        inp.lock = "a print job runs (JOB_ABORT to stop it)"
+        self.cur = a
+        inp.busy = a + 1
+        sp.cur = a
+        self._set('feed', 'input %d to home_1' % (a + 1,))
+        inp._select(a)
+        ms = inp.mstepper
+        ms.do_enable(True)
+        ms.do_set_position(0.)
+        trig = inp._home1_edge(a)
+        inp._set_zero(trig)
+        sp.head, sp.joints = 0., []
+        inp.encoder.offset_steps = inp.encoder.steps
+        if self.usage is not None:
+            self.usage.session_begin()
+    def _run(self):
+        self._prepare()
+        self.state = 'preparing'
+        self._loop()
+    def _phase_target(self):
+        # what the preparation still needs: ('encoder' | 'fill' | 'push', dist, cond) or None
+        inp = self.inp
+        if self.tip_at_encoder is None:
+            # limits count from the start of the phase (splices may interrupt it)
+            limit = self.max_to_encoder - self.sp.head
+            return 'encoder', limit, (lambda: self._enc() >= 0.5)
+        if self.ref is None:
+            if self.fill_start is None:
+                self.fill_start = self.sp.head
+            cond, seen = self._max_cond()
+            return 'fill', self.max_fill - (self.sp.head - self.fill_start), cond, seen
+        if self.state == 'preparing':
+            return 'push', self.load_out - self._enc(), None
+        return None
+    def _loop(self):
+        inp, sp = self.inp, self.sp
+        while True:
+            self._check_stop()
+            if self.end_request:
+                self.state = 'ended'
+                self._set('ended', 'job over: JOB_UNLOAD retracts the string')
+                return
+            if self.paused and self.state in ('running', 'loading', 'paused'):
+                self._sleep(0.3)
+                continue
+            nj = self._next_joint()
+            R = nj[0] - self._blade_c() if nj else None
+            if R is not None and R <= 0.3:
+                self._splice_next(nj)
+                continue
+            ph = self._phase_target()
+            if ph is not None:
+                what = ph[0]
+                dist = ph[1] if R is None else min(ph[1], R)
+                if what == 'encoder':
+                    self._set('feed', 'tip to the encoder')
+                    inp.encoder.offset_steps = inp.encoder.steps
+                    moved, at = self._feed(dist, self.feed_speed, ph[2])
+                    if at is not None or self._enc() >= 0.5:
+                        inp._settle()
+                        self.tip_at_encoder = round(sp.head - self._enc(), 1)
+                    elif R is None or moved < R - 0.5:
+                        self._fail("encoder did not turn within %.0f mm" % (self.max_to_encoder,))
+                elif what == 'fill':
+                    self._set('fill', 'filling the buffer')
+                    head0 = sp.head
+                    moved, at = self._feed(dist, self.feed_speed, ph[2])
+                    if at is not None:
+                        self._max_event(head0, at, ph[3], moved)
+                    elif R is None or moved < R - 0.5:
+                        self._fail("buffer_max not reached within %.0f mm" % (self.max_fill,))
+                else:
+                    self._set('push', 'tip %.0f mm past the encoder' % (self.load_out,))
+                    if dist > 0.05:
+                        self._feed(dist, self.feed_speed)
+                    if R is None or R >= ph[1]:
+                        self.state = 'loading'
+                        self._set('loading', 'waiting for the printer to load the filament')
+                continue
+            # running: keep the buffer full, cut where the plan says
+            level = self._level()
+            room = self._buf_max() - level
+            if R is not None and R <= room + 0.5:
+                self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,))
+                self._feed(R, self.refill_speed)
+                continue
+            if room > self.refill_margin:
+                self._set('refill', 'buffer %.0f mm below full' % (room,))
+                cond, seen = self._max_cond()
+                head0 = sp.head
+                enc0 = self._enc()
+                lim = room + self.buffer_capacity
+                if R is not None:
+                    lim = min(lim, R)
+                moved, at = self._feed(lim, self.refill_speed, cond)
+                if at is not None:
+                    self._max_event(head0, at, seen, moved)
+                    self.warnings.pop('feed', None)
+                elif R is None or moved < R - 0.5:
+                    # not full: either the printer took it (faster than the feed) or the filament is stuck
+                    inp._settle()
+                    kept = moved - (self._enc() - enc0)
+                    if kept > room + self.buffer_capacity:
+                        self._fail("buffer_max not reached: %.0f mm fed, only %.0f mm left through the encoder"
+                                   % (moved, moved - kept))
+                    self.warnings['feed'] = "the printer takes more than the P3 feeds (%.0f mm/s)" % (
+                        self.refill_speed,)
+                continue
+            self.inp.busy = 0
+            self._set('wait', 'buffer full' if self.state != 'loading'
+                      else 'waiting for the printer to load the filament')
+            self._sleep(0.2)
+    def _splice_next(self, nj):
+        inp, sp = self.inp, self.sp
+        c_target, b, J = nj
+        a = self.cur
+        heat, comp, cool, key = self._splice_values(a, b)
+        k = self.joints_made + 1
+        self.splice_started = self.reactor.monotonic()
+        self._set('cut', 'joint %d: input %d -> %d' % (k, a + 1, b + 1))
+        inp.busy = a + 1
+        tail, trig = sp._cut(a)
+        c = sp.head - tail
+        sp._align(tail)
+        sp._park_input(a, trig)
+        self._set('splice', 'joint %d: input %d -> %d (%s: %.1f s, %.1f mm, %.1f s)'
+                  % (k, a + 1, b + 1, key, heat, comp, cool))
+        sp._splice(b, heat, comp, cool)
+        self.cur = b
+        self.joints_made = k
+        self.joint_c.append(round(c, 2))
+        self.splices += 1
+        took = self.reactor.monotonic() - self.splice_started
+        self.splice_times = (self.splice_times + [round(took, 1)])[-10:]
+        self.splice_started = None
+        if self.usage is not None:
+            self.usage.add_splice()
+            self.usage.end_of_procedure()
+        logging.info("p3_job: joint %d at c %.2f (target %.2f, J %.1f), %.1f s", k, c, c_target, J, took)
+    def _unload(self, force):
+        inp, sp = self.inp, self.sp
+        self.state = 'unloading'
+        a = self.cur
+        inp.busy = a + 1
+        inp._select(a)
+        inp.mstepper.do_enable(True)
+        inp.out_stepper.do_enable(True)
+        self._set('unload', 'retracting the string into input %d' % (a + 1,))
+        limit = sp.head + self.unload_extra
+        moved, at = self._feed_back(limit)
+        inp._settle()
+        if self._pressed(inp.btn_home):
+            self._fail("home_1 did not release while unloading")
+        inp._move(a, -inp.back_off, inp.approach_speed)
+        try:
+            trig = inp._edge(a, inp.home_endstop, 'home_1', inp.chunk + inp.back_off + 5., inp.approach_speed, True)
+        except p3_inputs._Stopped:
+            raise
+        except self.printer.command_error:
+            self._fail("home_1 not found again after unloading")
+        inp._park(a, trig)
+        sp.head, sp.joints = 0., []
+        self.segments, self.plan_complete = [], False
+        self.state = 'idle'
+        self._set('idle', 'unloaded, input %d parked' % (a + 1,))
+        self._motors(False)
+    def _feed_back(self, limit):
+        inp, sp = self.inp, self.sp
+        return sp._sync(-limit, self.unload_speed, cond=lambda: not self._pressed(inp.btn_home))
+    def _joints_in_path(self):
+        # joints the printer has not consumed yet (c beyond the nozzle)
+        if not self.joint_c:
+            return []
+        cn = self._target_c(self.last_e) if (self.loaded and self.last_e is not None) else None
+        if cn is None:
+            return list(self.joint_c)
+        return [c for c in self.joint_c if c > cn]
+    # commands
+    cmd_JOB_ADD_SEGMENTS_help = "Add segments to the splice plan: SEGMENTS=<input>:<mm>,... [LAST=0|1]"
+    def cmd_JOB_ADD_SEGMENTS(self, gcmd):
+        if self.state not in ('idle',) + ACTIVE:
+            raise gcmd.error("JOB_ADD_SEGMENTS: job %s (JOB_RESET / JOB_UNLOAD first)" % (self.state,))
+        if self.plan_complete:
+            raise gcmd.error("JOB_ADD_SEGMENTS: the plan is already complete (LAST=1)")
+        new = self._parse_segments(gcmd.get('SEGMENTS'), self.inp.active)
+        segs = [list(s) for s in self.segments]
+        for s in new:
+            if segs and segs[-1][0] == s[0]:
+                segs[-1][1] += s[1]             # same input again: no joint
+            else:
+                segs.append(s)
+        prev_segments = self.segments
+        self.segments = segs
+        err = self._check_plan()
+        if err is None and self.state in ACTIVE and self.sp.head > 0.:
+            # the next joint must still be ahead of the blade
+            nj = self._next_joint()
+            if nj is not None and nj[0] < self._blade_c() - 0.5:
+                err = "too late, the blade is already %.0f mm past the next joint" % (self._blade_c() - nj[0],)
+        if err is not None:
+            self.segments = prev_segments
+            raise gcmd.error("JOB_ADD_SEGMENTS: " + err)
+        self.plan_complete = bool(gcmd.get_int('LAST', 0, minval=0, maxval=1))
+        gcmd.respond_info("JOB: %d segments, %.0f mm planned%s" % (
+            len(self.segments), self._plan_total(), " (complete)" if self.plan_complete else ""))
+    cmd_JOB_START_help = "Start the print job: JOB_START [MATERIALS=<input>:<name>,...] [LEAD=0] [SCALE=<a>]" \
+                         " [NAME=<id>] (segments from JOB_ADD_SEGMENTS)"
+    def cmd_JOB_START(self, gcmd):
+        if self.state != 'idle':
+            raise gcmd.error("JOB_START: job %s" % (self.state,))
+        if not self.segments:
+            raise gcmd.error("JOB_START: no segments (JOB_ADD_SEGMENTS first)")
+        inp = self.inp
+        if inp.busy or inp.lock or self.sp.running or self.sp.session is not None:
+            raise gcmd.error("JOB_START: the P3 is busy (%s)" % (inp.lock or 'another procedure',))
+        segs, complete = self.segments, self.plan_complete
+        self._reset_job()
+        self.segments, self.plan_complete = segs, complete
+        mats = gcmd.get('MATERIALS', '')
+        for part in [p for p in mats.split(',') if p.strip()]:
+            m = re.match(r'^(\d+):(.+)$', part.strip())
+            if not m:
+                raise gcmd.error("JOB_START: bad material '%s' (input:name)" % (part,))
+            self.materials[int(m.group(1)) - 1] = m.group(2)
+        self.lead = gcmd.get_float('LEAD', 0., minval=0., maxval=5000.)
+        self.n0 = self.lead
+        self.scale = gcmd.get_float('SCALE', self.scale_default, minval=1. - self.max_scale_dev,
+                                    maxval=1. + self.max_scale_dev)
+        self.scale0 = self.scale
+        self.job_name = gcmd.get('NAME', '')
+        err = self._check_plan()
+        if err is not None:
+            raise gcmd.error("JOB_START: " + err)
+        for i, j in enumerate(self._joint_targets()):
+            self._splice_values(self.segments[i][0], j[1])        # settings valid for every pair
+        self.state = 'preparing'
+        self._start_task(self._run)
+        gcmd.respond_info("JOB: started (%d segments, first input %d)" % (len(self.segments),
+                                                                          self.segments[0][0] + 1))
+    cmd_JOB_LOADED_help = "The printer has loaded the filament; the print starts at E=0:" \
+                          " JOB_LOADED [NOZZLE=<string mm at the nozzle>] | [PATH=<encoder to nozzle mm>]"
+    def cmd_JOB_LOADED(self, gcmd):
+        if self.state not in ('loading', 'running', 'paused') or self.loaded:
+            raise gcmd.error("JOB_LOADED: job %s%s" % (self.state, ' (already loaded)' if self.loaded else ''))
+        path = gcmd.get_float('PATH', None, minval=0.)
+        if path is not None:
+            self.n0 = self._enc() - path
+        else:
+            self.n0 = gcmd.get_float('NOZZLE', self.n0)
+        if self.joints_made and abs(self.n0 - self.lead) > 5.:
+            self.warnings['load'] = ("string at the nozzle %.0f mm, the joints made before loading assumed %.0f"
+                                     % (self.n0, self.lead))
+        if self.joints_made:
+            first = self.joint_c[0]
+            if first <= self.n0:
+                raise gcmd.error("JOB_LOADED: the first joint (%.0f) is already past the nozzle (%.0f)"
+                                 % (first, self.n0))
+        self.loaded = True
+        self.syncs = [(self.reactor.monotonic(), 0.)]
+        self.last_e = 0.
+        self.state = 'running'
+        gcmd.respond_info("JOB: loaded, string at the nozzle %.1f mm from the tip" % (self.n0,))
+    cmd_JOB_SYNC_help = "Printer plan position (filament consumed since the print start): JOB_SYNC E=<mm>"
+    def cmd_JOB_SYNC(self, gcmd):
+        e = gcmd.get_float('E')
+        if not self.loaded or self.state not in ACTIVE:
+            return
+        now = self.reactor.monotonic()
+        if self.last_e is not None and e < self.last_e - 50.:
+            self.warnings['sync'] = "E went back %.1f mm" % (self.last_e - e,)
+        self.syncs.append((now, e))
+        self.syncs = [s for s in self.syncs if s[0] >= now - 60.][-200:]
+        self.last_e = e
+        if not self.enc_track or e - self.enc_track[-1][0] >= 10.:
+            self.enc_track = (self.enc_track + [[round(e, 1), round(self._enc(), 1)]])[-200:]
+    cmd_JOB_PAUSE_help = "Hold feeding and splicing (a running splice finishes)"
+    def cmd_JOB_PAUSE(self, gcmd):
+        if self.state not in ('loading', 'running'):
+            raise gcmd.error("JOB_PAUSE: job %s" % (self.state,))
+        self.paused = True
+        self.state = 'paused'
+    cmd_JOB_RESUME_help = "Allow feeding and splicing again"
+    def cmd_JOB_RESUME(self, gcmd):
+        if self.state != 'paused':
+            raise gcmd.error("JOB_RESUME: job %s" % (self.state,))
+        self.paused = False
+        self.state = 'running' if self.loaded else 'loading'
+    cmd_JOB_END_help = "Print over: stop producing (then JOB_UNLOAD)"
+    def cmd_JOB_END(self, gcmd):
+        if self.state not in ACTIVE:
+            raise gcmd.error("JOB_END: job %s" % (self.state,))
+        self.end_request = True
+        self.paused = False
+        self.state = 'ending'
+        # the fitted scale is the start value of the next job (joints made before loading use it)
+        if self.fit is not None and 'scale' not in self.warnings and self.fit['n'] >= self.fit_min_events:
+            self.scale_default = round(self.scale, 5)
+            self.scale_sigma_default = min(self.scale_sigma_default, 0.002)
+            cf = self.printer.lookup_object('configfile')
+            cf.set(self.name, 'scale', "%.5f" % (self.scale,))
+            cf.set(self.name, 'scale_sigma', "%.4f" % (self.scale_sigma_default,))
+            gcmd.respond_info("JOB: scale %.5f from %d buffer references (SAVE_CONFIG to keep)"
+                              % (self.scale, self.fit['n']))
+    cmd_JOB_UNLOAD_help = "Retract the string into the current input and park it (after JOB_END; the printer" \
+                          " has released the filament): JOB_UNLOAD [FORCE=0]"
+    def cmd_JOB_UNLOAD(self, gcmd):
+        if self.task_running or self.state not in ('ended', 'aborted', 'error'):
+            raise gcmd.error("JOB_UNLOAD: job %s%s" % (self.state, ' (busy)' if self.task_running else ''))
+        if self.cur is None:
+            raise gcmd.error("JOB_UNLOAD: nothing loaded by this job")
+        left = self._joints_in_path()
+        force = gcmd.get_int('FORCE', 0, minval=0, maxval=1)
+        if self.state != 'ended' and not force:
+            raise gcmd.error("JOB_UNLOAD: the job ended with '%s' (%s): the string may be cut or half spliced;"
+                             " check the path, then FORCE=1 (or clear it by hand and JOB_RESET)"
+                             % (self.state, self.error))
+        if left and not force:
+            cn = self._target_c(self.last_e) if self.loaded and self.last_e is not None else 0.
+            raise gcmd.error("JOB_UNLOAD: %d joint(s) still in the path (would be pulled into input %d):"
+                             " purge %.0f mm through the printer first, or FORCE=1"
+                             % (len(left), self.cur + 1, max(left) - cn + 10.))
+        self.error = ''
+        self.inp.lock = "the job is unloading"
+        self._start_task(lambda: self._unload(force))
+        gcmd.respond_info("JOB: unloading")
+    cmd_JOB_ABORT_help = "Stop the job now (heater off, drives stop); the string stays in the path"
+    def cmd_JOB_ABORT(self, gcmd):
+        if self.state in ('idle',):
+            raise gcmd.error("JOB_ABORT: no job")
+        if self.task_running:
+            self.inp.stop_request = True
+            gcmd.respond_info("JOB: stopping")
+        elif self.state in ACTIVE:
+            self.state = 'aborted'
+    cmd_JOB_RESET_help = "Forget the job (the path was cleared by hand): unlock the P3"
+    def cmd_JOB_RESET(self, gcmd):
+        if self.task_running:
+            raise gcmd.error("JOB_RESET: the job runs (JOB_ABORT first)")
+        if self.state in ACTIVE:
+            raise gcmd.error("JOB_RESET: job %s (JOB_ABORT first)" % (self.state,))
+        inp = self.inp
+        if self._pressed(inp.btn_home) or self._pressed(inp.btn_home2):
+            raise gcmd.error("JOB_RESET: filament at home_1/home_2: clear the path first")
+        self._reset_job()
+        self.segments, self.plan_complete = [], False
+        self.sp.head, self.sp.joints = 0., []
+        inp.lock = ''
+        if self.usage is not None:
+            self.usage.session_end()
+        gcmd.respond_info("JOB: reset")
+    cmd_JOB_SPLICE_SETTINGS_help = "Splice settings for a material pair (algorithm offsets, 0.5 s / 0.5 mm / 0.5 s" \
+                                   " per unit): JOB_SPLICE_SETTINGS FROM=<material|ANY> TO=<material|ANY>" \
+                                   " [HEAT] [COMPRESSION] [COOLING] (SAVE_CONFIG to keep)"
+    def cmd_JOB_SPLICE_SETTINGS(self, gcmd):
+        key = '%s_%s' % (self._mat_key(gcmd.get('FROM')), self._mat_key(gcmd.get('TO')))
+        d = self.sp.defaults
+        old = self.pairs.get(key, (d['heat'], d['compression'], d['cooling']))
+        vals = (gcmd.get_float('HEAT', old[0], minval=-10., maxval=10.),
+                gcmd.get_float('COMPRESSION', old[1], minval=-10., maxval=10.),
+                gcmd.get_float('COOLING', old[2], minval=-10., maxval=10.))
+        if vals != old or key not in self.pairs:
+            heat = self.sp.heat_base + vals[0] * self.sp.step
+            v = self.printer.lookup_object('gcode_macro ' + self.sp.heat_macro).variables
+            if heat <= 0. or heat > float(v['max_time']):
+                raise gcmd.error("JOB_SPLICE_SETTINGS: HEAT=%+.1f gives %.1f s, limit 0 ... %.1f s"
+                                 % (vals[0], heat, float(v['max_time'])))
+            self.pairs[key] = vals
+            self.printer.lookup_object('configfile').set(self.name, 'pair_' + key,
+                                                          "%.1f, %.1f, %.1f" % vals)
+        gcmd.respond_info("JOB: splice settings %s: heat %+.1f, compression %+.1f, cooling %+.1f"
+                          " (SAVE_CONFIG to keep)" % ((key,) + tuple(vals)))
+    cmd_JOB_STATUS_help = "Report the print job"
+    def cmd_JOB_STATUS(self, gcmd):
+        st = self.get_status(self.reactor.monotonic())
+        gcmd.respond_info("JOB %s (%s): joint %d/%d, input %s, E %s / %.0f, buffer %s, scale %.4f%s%s" % (
+            st['state'], st['message'] or st['step'], st['joints_made'], st['joints_planned'],
+            st['input'] or '-', '-' if st['e'] is None else '%.0f' % st['e'], st['plan_total'],
+            '-' if st['buffer_level'] is None else '%.0f' % st['buffer_level'], st['scale'],
+            (', error: ' + st['error']) if st['error'] else '',
+            (', warnings: ' + '; '.join(st['warnings'].values())) if st['warnings'] else ''))
+    def capabilities(self):
+        times = self.splice_times
+        t = sum(times) / len(times) if times else self.splice_time_default
+        usable = max(0., self._buf_max() - self._buf_min() - self.refill_margin)
+        return {'feed_speed': self.refill_speed, 'splice_time': round(t, 1), 'buffer_usable': round(usable, 1),
+                'max_rate': round(usable / t, 2) if t > 0. else 0., 'min_segment': self.min_segment}
+    def get_status(self, eventtime):
+        if self.inp is None or self.sp is None:
+            return {'state': self.state}
+        nj = self._next_joint() if self.segments else None
+        level = self._level() if self.ref is not None and self.inp.encoder is not None else None
+        e = self.last_e
+        # where the print is: the next joint the nozzle will see
+        next_at_nozzle = None
+        if e is not None:
+            J = 0.
+            for s in self.segments[:-1]:
+                J += s[1]
+                if J > e:
+                    next_at_nozzle = round(J - e, 1)
+                    break
+        seg_idx = 0
+        if e is not None:
+            J = 0.
+            for idx, s in enumerate(self.segments):
+                J += s[1]
+                seg_idx = idx
+                if J > e:
+                    break
+        busy = 0.
+        cap = self.capabilities()
+        if self.splice_started is not None:
+            busy = max(0., cap['splice_time'] - (eventtime - self.splice_started))
+        margin = None
+        if level is not None:
+            if self.rate > 0.05:
+                margin = round((level - self._buf_min()) / self.rate - busy, 1)
+            else:
+                margin = 999.
+        return {
+            'state': self.state, 'step': self.step, 'message': self.message, 'error': self.error,
+            'warnings': dict(self.warnings), 'name': self.job_name, 'paused': self.paused,
+            'loaded': self.loaded, 'segments': len(self.segments), 'plan_complete': self.plan_complete,
+            'plan_total': round(self._plan_total(), 1), 'segment': seg_idx + 1 if self.segments else 0,
+            'segment_inputs': [s[0] + 1 for s in self.segments][:200],
+            'joints_made': self.joints_made, 'joints_planned': max(0, len(self.segments) - 1),
+            'input': None if self.cur is None else self.cur + 1,
+            'next_input': None if nj is None else nj[1] + 1,
+            'next_cut_in': None if nj is None else round(nj[0] - self._blade_c(), 1),
+            'next_joint_at_nozzle_in': next_at_nozzle,
+            'e': None if e is None else round(e, 1),
+            'progress': round(e / self._plan_total(), 4) if (e is not None and self._plan_total() > 0) else 0.,
+            'materials': {str(k + 1): v for k, v in self.materials.items()},
+            'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
+            'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
+            'margin_s': margin, 'busy_s': round(busy, 1),
+            'usable_level': None if level is None else round(level - self._buf_min(), 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
+            'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
+            'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
+            'max_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
+            'enc_track': list(self.enc_track),
+            'joint_c': list(self.joint_c)[-50:], 'joints_in_path': len(self._joints_in_path()),
+            'splices': self.splices, 'splice_times': list(self.splice_times),
+            'tip_at_encoder': self.tip_at_encoder, 'capabilities': cap,
+            'pairs': {k: list(v) for k, v in self.pairs.items()},
+        }
+
+def load_config(config):
+    return P3Job(config)
