@@ -170,8 +170,6 @@ CW_MATS = [('PLA', 210), ('PETG', 240), ('ABS', 250), ('ASA', 255)]
 CW_MAT_BTNS = [(24 + k * 190, 200, 24 + k * 190 + 176, 270) for k in range(4)]
 CW_IN_A, CW_IN_B = (24, 300, 280, 376), (300, 300, 556, 376)
 CW_NEXT = (576, 300, W - 24, 376)
-CW_LEFT = (24, 300, 300, 376)
-CW_PURGED = (396, 304, W - 24, 376)        # purge page: Done, nozzle off (right of the extruder buttons)
 CW_ROWS = [('heat', 'heat', 140), ('compression', 'compression', 196), ('cooling', 'cooling', 252)]
 CW_TUBE = ([(mm, (24 + k * 190, 212, 24 + k * 190 + 180, 276)) for k, mm in enumerate((-250, -100, -50, -10))] +
            [(mm, (24 + k * 133, 304, 24 + k * 133 + 125, 376)) for k, mm in enumerate((10, 50, 100, 250))])
@@ -2068,6 +2066,9 @@ class Screen:
     def nozzle_hot(self):
         h = self.host()
         return h is not None and h['target'] >= h['min'] and h['nozzle'] >= h['target'] - 5.
+    def joint_inputs(self, j):
+        ins = j.get('segment_inputs') or []
+        return ('%d -> %d' % (ins[0], ins[1])) if len(ins) >= 2 else ''
     def wizard_temp(self):
         mats = self.job().get('materials') or {}
         for m in mats.values():
@@ -2119,7 +2120,7 @@ class Screen:
         if not gripped:
             step = '5  Move the filament to the extruder gears'
         elif cal:
-            step = '6  Extrude until the colour changes at the nozzle'
+            step = '6  Extrude until the colour changes %s at the nozzle' % (self.joint_inputs(j),)
         else:
             step = '6  Extrude until the filament is at the nozzle'
         d.text((24, 88), step, font=self.f_mid, fill=FG)
@@ -2128,6 +2129,9 @@ class Screen:
         if abs(pend) > 0.05 or (j.get('step') == 'push'):
             info += ' - moving' + ('' if abs(pend) < 0.05 else ' %+.0f mm' % (pend,))
         if gripped:
+            jc = (j.get('joint_c') or [None])[0]
+            if cal and jc is not None and enc is not None:
+                info = 'joint %.0f mm past the P3 encoder' % (enc - jc,)
             info = self.nozzle_text() + ('' if not info else ' - ' + info)
         d.text((24, 124), info[:66], font=self.f_small, fill=DIM)
         ans = j.get('request_msg') or ''
@@ -2155,15 +2159,13 @@ class Screen:
         for mm, r in LW_EXT:
             self.button(d, r, '%+d' % (mm,), (60, 60, 66) if not hot else (ACC if mm > 0 else (150, 90, 30)))
         self.button(d, LW_DONE, 'Colour changed' if cal else 'Loaded', (40, 140, 70))
-    # printer link calibration wizard: 1 filament type, heat + purge (or skip), nozzle off, 2 splice settings,
-    # 3 tube length; then the job (4 push to the tube end, 5 gears, 6 nozzle, 7 colour changed) on the job page
+    # printer link calibration wizard: 1 filament type and inputs, 2 splice settings, 3 tube length; then the job
+    # (4 push to the tube end, 5 gears, 6 heat + extrude to the nozzle, 7 colour changed) on the job page
     def cw_inputs(self):
         return [k + 1 for k, i in enumerate(self.inputs()) if i.get('detected')] or list(range(1, 9))
     def touch_calwiz(self, x, y):
         cw, j = self.cw, self.job()
         if inside(MENU_BACK, x, y):
-            if cw['step'] in ('heat', 'purge'):
-                self.request('ACTION=cool', 'nozzle off')
             self.page = 'menu'
             return
         st = cw['step']
@@ -2185,24 +2187,9 @@ class Screen:
                     dflt = (self.status.get('p3_splice') or {}).get('defaults') or {}
                     vals = pair or (dflt.get('heat', 0.), dflt.get('compression', 0.), dflt.get('cooling', 0.))
                     cw['heat'], cw['compression'], cw['cooling'] = (float(v) for v in vals)
-                    cw['step'] = 'heat'
+                    cw['step'] = 'splice'
                     self.message = ''
-                    self.request('ACTION=heat TEMP=%d' % (t,), 'heat')
                     return
-        elif st == 'heat':
-            if inside(CW_LEFT, x, y):                       # skip the purge: nozzle off, on to the splice
-                self.request('ACTION=cool', 'nozzle off')
-                cw['step'] = 'splice'
-            elif inside(CW_NEXT, x, y) and self.nozzle_hot():
-                cw['step'] = 'purge'
-        elif st == 'purge':
-            for mm, r in LW_EXT:
-                if inside(r, x, y):
-                    self.request('ACTION=extrude LENGTH=%d' % (mm,), 'extruder %+d mm' % (mm,))
-                    return
-            if inside(CW_PURGED, x, y):
-                self.request('ACTION=cool', 'nozzle off')
-                cw['step'] = 'splice'
         elif st == 'splice':
             for key, label, y0 in CW_ROWS:
                 if y0 <= y < y0 + 50:
@@ -2231,8 +2218,7 @@ class Screen:
         st = cw['step']
         d.text((24, 12), 'Printer link calibration', font=self.f_mid, fill=FG)
         self.button(d, MENU_BACK, 'Cancel', (70, 70, 80))
-        title = {'mat': '1  Filament type (both inputs)', 'heat': '1  Heating the nozzle for a purge',
-                 'purge': '1  Purge the extruder', 'splice': '2  Splice settings %s -> %s' % (cw['mat'], cw['mat']),
+        title = {'mat': '1  Filament type (both inputs)', 'splice': '2  Splice settings %s -> %s' % (cw['mat'], cw['mat']),
                  'tube': '3  Tube length P3 -> extruder (estimate)'}[st]
         d.text((24, 88), title, font=self.f_mid, fill=FG)
         msg = j.get('request_msg') or ''
@@ -2246,20 +2232,6 @@ class Screen:
                 self.button(d, r, '%s %d' % (name, t))
             self.button(d, CW_IN_A, 'input A: %d' % (cw['a'],), (70, 70, 80))
             self.button(d, CW_IN_B, 'input B: %d' % (cw['b'],), (70, 70, 80))
-        elif st == 'heat':
-            d.text((24, 130), self.nozzle_text(), font=self.f_mid, fill=(250, 200, 50) if not self.nozzle_hot() else (120, 220, 120))
-            d.text((24, 176), 'then purge the extruder with a colour unlike input %d,' % (cw['b'],), font=self.f_small, fill=DIM)
-            d.text((24, 202), 'so the change to input %d shows at once' % (cw['b'],), font=self.f_small, fill=DIM)
-            self.button(d, CW_LEFT, 'Skip purge', (90, 90, 100))
-            self.button(d, CW_NEXT, 'Purge', ACC if self.nozzle_hot() else (60, 60, 66))
-        elif st == 'purge':
-            d.text((24, 128), self.nozzle_text(), font=self.f_small, fill=DIM)
-            d.text((24, 160), 'load a filament unlike input %d into the extruder by hand and' % (cw['b'],), font=self.f_small, fill=DIM)
-            d.text((24, 186), 'extrude until only that colour comes out; then remove it', font=self.f_small, fill=DIM)
-            d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
-            for mm, r in LW_EXT:
-                self.button(d, r, '%+d' % (mm,), ACC if mm > 0 else (150, 90, 30))
-            self.button(d, CW_PURGED, 'Done: nozzle off', (40, 140, 70))
         elif st == 'splice':
             d.text((24, 114), 'offsets in steps (0 = default), kept for %s -> %s' % (cw['mat'], cw['mat']), font=self.f_small, fill=DIM)
             for key, label, y0 in CW_ROWS:
@@ -2276,7 +2248,7 @@ class Screen:
             d.text(((W - tw) / 2, 166), '%d mm' % (cw['tube'],), font=self.f_mid, fill=FG)
             self.button(d, CW_NEXT, 'Start')
         if msg:
-            y = {'mat': 276, 'heat': 240, 'purge': 222, 'splice': 316, 'tube': 280}[st]
+            y = {'mat': 276, 'splice': 316, 'tube': 280}[st]
             d.text((24, y), msg[:52 if st == 'splice' else 66], font=self.f_small, fill=(250, 200, 50))
         self.draw_bar(d)
     def touch_job(self, kind, x, y):
