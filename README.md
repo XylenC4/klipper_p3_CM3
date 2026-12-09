@@ -35,7 +35,7 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | Path | Content |
 |---|---|
 | `klippy/extras/p3_inputs.py` | filament inputs: presence, homing, parking, unloading, park-length measurement, path calibration (`PATH_CALIBRATE`), continuous drive moves |
-| `klippy/extras/p3_job.py` | print jobs driven by the printer ([klipper_p3_host](https://github.com/XylenC4/klipper_p3_host)): splice plan, preparation, loading, buffer refill with buffer_max references and scale fit, splices per material pair, unload; status object `p3_job` |
+| `klippy/extras/p3_job.py` | print jobs driven by the printer ([klipper_p3_host](https://github.com/XylenC4/klipper_p3_host)): splice plan, preparation, loading, buffer refill, scale fit on buffer_min references (taken only when no splice is near; buffer_max optional), splices per material pair, unload; status object `p3_job` |
 | `klippy/extras/p3_splice.py` | splice tuning wizard (`SPLICE_TUNE`, `_AGAIN`, `_FINISH`, `_FEED`, `_CUT`, `_ABORT`) |
 | `klippy/extras/p3_cutter.py` | cutter: homing, cut through the 90° home window, test commands (continuous motor runs) |
 | `klippy/extras/p3_cam.py` | selector cam homing and drive selection |
@@ -46,7 +46,7 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | `tools/install.sh` | CM3 setup (UART, display, board pins, tools, screen, host module links) |
 | `tools/p3-klipper-fw` | build / flash the MCU firmware matching the host Klipper; link the host modules |
 | `tools/p3-mcu` | flash / reset the MCU from the CM3 (ROM bootloader, safe entry, image check), back up and restore the original firmware |
-| `tools/p3-screen` | screen program (framebuffer + touch): print job page (progress, buffer, margin, calibration plot: encoder track and buffer_max references with their fit, STOP, unload / reset), inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
+| `tools/p3-screen` | screen program (framebuffer + touch): print job page (progress, buffer, margin, calibration plot: encoder track and buffer references with their fit, STOP, unload / reset), inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
 
 ## Installation (on the CM3)
 

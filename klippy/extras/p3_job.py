@@ -12,10 +12,18 @@
 # n0 = string at the nozzle when the print starts (lead, e.g. purged while loading). Joint k (between
 # segment k and k+1, cumulative plan length J_k) is cut at c = n0 + a * J_k.
 #
-# Buffer: refilled up to buffer_max whenever its level estimate (last buffer_max reference + drive mm
+# Buffer: refilled up to buffer_max whenever its level estimate (last buffer reference + drive mm
 # - encoder mm) is refill_margin below the max, so every splice starts with an (almost) full buffer.
-# Each rising buffer_max edge is a reference point (printer E, head): a straight-line fit over these
-# gives the scale a (the encoder is only shown as a second, continuous track).
+# Calibration (calibration_sensor):
+#   min (default): every calibration_interval mm of E the P3 stops feeding and lets the printer drain the
+#     buffer down to buffer_min; the moment it presses is a reference point (printer E, head), taken with
+#     the drives standing still (retractions only move the loop, they do not shift a drive-counted edge).
+#     Only when no splice comes soon: the string up to the next cut must cover a full refill at the
+#     printer's current rate plus calibration_clearance, so the buffer is full again before the cut (an
+#     empty buffer at a splice stalls the print). Checked again while draining; otherwise skipped.
+#   max: every rising buffer_max edge during a refill is a reference point.
+# A straight-line fit over the reference points gives the scale a (the encoder is only shown as a second,
+# continuous track).
 #
 # Commands (all answer at once, the work runs in the background):
 #   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
@@ -67,6 +75,12 @@ class P3Job:
         self.fit_window = config.getint('fit_window', 20, minval=3)
         self.fit_min_span = config.getfloat('fit_min_span', 150., above=0.)
         self.outlier = config.getfloat('outlier', 5., above=0.)
+        self.cal_sensor = config.getchoice('calibration_sensor', {'min': 'min', 'max': 'max'}, 'min')
+        self.cal_interval = config.getfloat('calibration_interval', 300., above=0.)
+        self.cal_clearance = config.getfloat('calibration_clearance', 100., minval=0.)
+        self.cal_rate_limit = config.getfloat('calibration_rate_limit', 0.6, above=0., below=1.)
+        self.cal_timeout = config.getfloat('calibration_timeout', 300., above=0.)
+        self.cal_rate_window = config.getfloat('calibration_rate_window', 60., above=0.)
         self.unload_extra = config.getfloat('unload_extra', 300., minval=0.)
         box = config.getintlist('touch_stop_box', (570, 308, 776, 376), count=4)
         self.stop_box = tuple(box)
@@ -116,7 +130,13 @@ class P3Job:
         self.end_request = False
         self.task_running = False
         self.ref = None                 # buffer level reference {'level', 'head', 'enc'}
-        self.events = []                # buffer_max edges [{'t', 'e', 'f', 'used'}]
+        self.events = []                # buffer references [{'t', 'e', 'f', 'used', 'kind'}]
+        self.calibrating = False        # a buffer_min calibration runs (drain, then refill to buffer_max)
+        self.cal_last_e = None          # E of the last buffer_min reference
+        self.cal_retry_e = None         # after a cancelled one: not before this E
+        self.cal_skipped = ''           # why the due calibration waits
+        self.cal_count = 0
+        self.min_since = None           # buffer_min pressed since (monitor)
         self.fit = None
         self.syncs = []                 # [(monotonic, E)]
         self.last_e = None
@@ -279,16 +299,118 @@ class P3Job:
         t = seen.get('t', self.reactor.monotonic())
         enc = seen.get('enc', self._enc())
         self.ref = {'level': self._buf_max(), 'head': f, 'enc': enc}
-        if not seen.get('rising'):
-            # buffer_max was still pressed (above its release point): full, but no exact edge
+        self.calibrating = False
+        if not seen.get('rising') or self.cal_sensor != 'max':
+            # still pressed (above its release point): full, but no exact edge; min mode: level only
             return
+        self._reference(t, f, 'max')
+    def _reference(self, t, f, kind):
         e = self._e_at(t) if self.loaded else None
-        ev = {'t': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False}
+        ev = {'t': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False, 'kind': kind}
         if e is not None:
             self._add_event(ev)
         else:
             self.events.append(ev)
-        logging.info("p3_job: buffer_max at head %.2f E %s", f, ev['e'])
+        logging.info("p3_job: buffer_%s reference at head %.2f E %s", kind, f, ev['e'])
+    # buffer_min calibration
+    def _cal_rate(self):
+        # string mm/s the printer may take: its peak over the last calibration_rate_window s (a purge tower
+        # after slow perimeters must not outrun the refill), at least the current encoder drain
+        return max(self.rate, self._peak_rate() * self.scale, 0.)
+    def _peak_rate(self):
+        s = self.syncs
+        if len(s) < 2:
+            return 0.
+        now = s[-1][0]
+        peak, j = 0., 0
+        for i in range(len(s)):
+            if s[i][0] < now - self.cal_rate_window:
+                continue
+            while j < i and s[i][0] - s[j][0] > 2.:
+                j += 1
+            k = max(0, j - 1) if s[i][0] - s[j][0] < 1. else j
+            dt = s[i][0] - s[k][0]
+            if dt >= 1.:
+                peak = max(peak, (s[i][1] - s[k][1]) / dt)
+        return max(peak, self.rate_e())
+    def _cal_room(self):
+        # string before the next cut (to the end of the known plan if it has no joint yet)
+        nj = self._next_joint()
+        if nj is not None:
+            return nj[0] - self._blade_c()
+        if self.plan_complete:
+            return float('inf')
+        return self._target_c(self._plan_total()) - self._blade_c()
+    def _cal_blocked(self, running=False):
+        # None if a buffer_min calibration may start now (running: may go on), else the reason. A running one
+        # keeps half the clearance as hysteresis (rate jitter, retractions)
+        r = self._cal_rate()
+        v = self.refill_speed
+        if r > self.cal_rate_limit * v:
+            return "printer too fast (%.1f mm/s)" % (r,)
+        # refill from min to max while the printer goes on: the drive moves full * v / (v - r)
+        need = (self._buf_max() - self._buf_min()) * v / (v - r) + self.cal_clearance * (0.5 if running else 1.)
+        room = self._cal_room()
+        if room < need:
+            return "splice in %.0f mm (needs %.0f)" % (room, need)
+        return None
+    def _cal_refill_ok(self, level):
+        # the running calibration can still refill to buffer_max before the next cut
+        r = self._cal_rate()
+        v = self.refill_speed
+        if r >= v:
+            return False
+        return self._cal_room() >= (self._buf_max() - level) * v / (v - r)
+    def _cal_due(self):
+        if (self.cal_sensor != 'min' or not self.loaded or self.state != 'running' or self.paused
+                or self.end_request or self.last_e is None):
+            return False
+        if self.cal_retry_e is not None and self.last_e < self.cal_retry_e:
+            return False
+        return self.cal_last_e is None or self.last_e - self.cal_last_e >= self._cal_step()
+    def _cal_step(self):
+        # until the fit has its references: shorter steps
+        n = len([x for x in self.events if x['used']])
+        return self.cal_interval if n >= self.fit_min_events else self.cal_interval / 3.
+    def _calibrate_min(self):
+        inp, sp = self.inp, self.sp
+        btn = inp.btn_buffer_min
+        self.cal_skipped = ''
+        self.cal_retry_e = None
+        self.calibrating = True
+        inp.busy = 0
+        self._set('calibrate', 'buffer calibration: the printer empties the buffer')
+        t0 = self.reactor.monotonic()
+        if self._pressed(btn):
+            # already empty (no edge): level reference only
+            self.ref = {'level': self._buf_min(), 'head': sp.head, 'enc': self._enc()}
+            self.cal_retry_e = (self.last_e or 0.) + 50.
+            return
+        while True:
+            self._check_stop()
+            now = self.reactor.monotonic()
+            if self._pressed(btn):
+                f, enc = sp.head, self._enc()
+                self.ref = {'level': self._buf_min(), 'head': f, 'enc': enc}
+                self.cal_count += 1
+                self.cal_last_e = self.last_e
+                self._reference(now, f, 'min')
+                return
+            why = None
+            if self.end_request or self.paused or self.state != 'running':
+                why = 'job %s' % ('ending' if self.end_request else self.state,)
+            elif now - t0 > self.cal_timeout:
+                why = 'buffer_min not reached within %.0f s' % (self.cal_timeout,)
+            else:
+                why = self._cal_blocked(running=True)
+            if why is not None:
+                # refill now (the loop does it), try again after the next interval
+                self.calibrating = False
+                self.cal_retry_e = (self.last_e or 0.) + 50.
+                self.cal_skipped = 'cancelled: ' + why
+                logging.info("p3_job: calibration cancelled: %s", why)
+                return
+            self.reactor.pause(now + 0.02)
     def _add_event(self, ev):
         if self.fit is not None and abs(ev['f'] - (self.fit['a'] * ev['e'] + self.fit['b'])) > self.outlier:
             ev['outlier'] = True
@@ -332,7 +454,13 @@ class P3Job:
             self.enc_samples = [s for s in self.enc_samples if s[0] >= eventtime - 5.]
             s = self.enc_samples
             self.rate = (s[-1][1] - s[0][1]) / (s[-1][0] - s[0][0]) if s[-1][0] - s[0][0] > 0.5 else 0.
-            self.starved = self.loaded and self._pressed(self.inp.btn_buffer_min)
+            low = self._pressed(self.inp.btn_buffer_min)
+            if not low:
+                self.min_since = None
+            elif self.min_since is None:
+                self.min_since = eventtime
+            # a calibration presses buffer_min on purpose (the refill starts at once)
+            self.starved = self.loaded and low and not (self.calibrating and eventtime - self.min_since < 3.)
             if self.starved:
                 self.warnings['starved'] = "buffer empty: the printer pulls against the P3"
             else:
@@ -515,7 +643,14 @@ class P3Job:
                         self.state = 'loading'
                         self._set('loading', 'waiting for the printer to load')
                 continue
-            # running: keep the buffer full, cut where the plan says
+            # running: buffer calibration on buffer_min when due and no splice comes soon
+            if self._cal_due():
+                why = self._cal_blocked()
+                if why is None:
+                    self._calibrate_min()
+                    continue
+                self.cal_skipped = why
+            # keep the buffer full, cut where the plan says
             level = self._level()
             room = self._buf_max() - level
             if R is not None and R <= room + 0.5:
@@ -543,6 +678,7 @@ class P3Job:
                                    % (moved, moved - kept))
                     self.warnings['feed'] = "the printer takes more than the P3 feeds (%.0f mm/s)" % (
                         self.refill_speed,)
+                    self.calibrating = False
                 continue
             self.inp.busy = 0
             self._set('wait', 'buffer full' if self.state != 'loading'
@@ -554,6 +690,7 @@ class P3Job:
         a = self.cur
         heat, comp, cool, key = self._splice_values(a, b)
         k = self.joints_made + 1
+        self.calibrating = False
         self.splice_started = self.reactor.monotonic()
         self._set('cut', 'joint %d: input %d -> %d' % (k, a + 1, b + 1))
         inp.busy = a + 1
@@ -881,10 +1018,17 @@ class P3Job:
         cap = self.capabilities()
         if self.splice_started is not None:
             busy = max(0., cap['splice_time'] - (eventtime - self.splice_started))
-        margin = None
+        # usable: what the printer can rely on. During a buffer_min calibration (only started when the P3 can
+        # refill completely before the next cut) the buffer counts as full: no slow-down for it.
+        usable = None
         if level is not None:
+            usable = level - self._buf_min()
+            if self.calibrating and self._cal_refill_ok(level):
+                usable = max(usable, cap['buffer_usable'])
+        margin = None
+        if usable is not None:
             if self.rate > 0.05:
-                margin = round((level - self._buf_min()) / self.rate - busy, 1)
+                margin = round(usable / self.rate - busy, 1)
             else:
                 margin = 999.
         return {
@@ -905,10 +1049,15 @@ class P3Job:
             'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
             'margin_s': margin, 'busy_s': round(busy, 1),
-            'usable_level': None if level is None else round(level - self._buf_min(), 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
+            'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
-            'max_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
+            'ref_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
+            'calibration': {'sensor': self.cal_sensor, 'active': self.calibrating, 'count': self.cal_count,
+                            'next_in': (None if self.cal_sensor != 'min' or self.last_e is None else round(
+                                max(0., (self.cal_last_e if self.cal_last_e is not None else -1e9)
+                                    + self._cal_step() - self.last_e), 1)),
+                            'waiting': self.cal_skipped},
             'enc_track': list(self.enc_track),
             'joint_c': list(self.joint_c)[-50:], 'joints_in_path': len(self._joints_in_path()),
             'splices': self.splices, 'splice_times': list(self.splice_times),

@@ -2031,11 +2031,12 @@ class Screen:
             self.run('JOB_RESET', 'reset')
     def job_plot(self, d, j):
         # x: printer filament (E). Deviation from 1:1 in mm, each track from its first point: encoder
-        # (continuous line), buffer_max references (dots, hollow = not used) and the fit through them (line)
+        # (continuous line), buffer references (buffer_min or buffer_max, dots, hollow = not used) and the fit
+        # through them (line)
         x0, y0, x1, y1 = JOB_PLOT
         d.rectangle(JOB_PLOT, outline=(70, 70, 80))
         enc = j.get('enc_track') or []
-        ev = [e for e in (j.get('max_events') or []) if e[0] is not None]
+        ev = [e for e in (j.get('ref_events') or j.get('max_events') or []) if e[0] is not None]
         used = [e for e in ev if e[2]]
         if len(enc) < 2 and not ev:
             d.text((x0 + 6, y0 + 3), 'string - printer (mm)', font=self.f_small, fill=DIM)
@@ -2073,7 +2074,8 @@ class Screen:
         d.line((x0 + 8, y1 - 12, x0 + 30, y1 - 12), fill=(120, 170, 255), width=2)
         d.text((x0 + 34, y1 - 24), 'encoder', font=self.f_small, fill=(120, 170, 255))
         d.ellipse((x0 + 140, y1 - 16, x0 + 148, y1 - 8), fill=(250, 200, 50))
-        d.text((x0 + 154, y1 - 24), 'buffer max', font=self.f_small, fill=(250, 200, 50))
+        sensor = (j.get('calibration') or {}).get('sensor', 'max')
+        d.text((x0 + 154, y1 - 24), 'buffer ' + sensor, font=self.f_small, fill=(250, 200, 50))
     def draw_job(self, d):
         j = self.job()
         st = j.get('state', '')
