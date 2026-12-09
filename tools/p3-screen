@@ -160,8 +160,9 @@ JOB_RIGHT = (400, 300, W - 24, 376)        # after an abort / error: Reset (path
 # loading wizard (job waits for the printer to load): P3 push / back row, printer extruder row (left of STOP)
 LW_P3 = [(-50, (24, 202, 136, 266)), (-10, (146, 202, 258, 266)), (-2, (268, 202, 380, 266)),
          (2, (420, 202, 532, 266)), (10, (542, 202, 654, 266)), (50, (664, 202, W - 24, 266))]
-LW_EXT = [(2, (24, 304, 124, 376)), (10, (134, 304, 234, 376)), (50, (244, 304, 344, 376))]
-LW_DONE = (354, 304, 556, 376)             # colour seen (calibration) / loaded (manual load)
+LW_EXT = [(-10, (24, 304, 92, 376)), (-2, (98, 304, 166, 376)), (2, (172, 304, 240, 376)),
+          (10, (246, 304, 314, 376)), (50, (320, 304, 388, 376))]
+LW_DONE = (396, 304, 556, 376)             # colour seen (calibration) / loaded (manual load)
 JOB_ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending', 'unloading')
 SEG_COL = [(66, 133, 244), (234, 67, 53), (251, 188, 5), (52, 168, 83), (171, 71, 188), (0, 172, 193),
            (255, 112, 67), (158, 157, 36)]  # per input (not the filament colour)
@@ -2036,7 +2037,10 @@ class Screen:
                 return True
         for mm, r in LW_EXT:
             if inside(r, x, y):
-                self.run('JOB_REQUEST ACTION=extrude LENGTH=%d' % (mm,), 'extrude %d mm' % (mm,))
+                if mm < 0 and not j.get('gripped'):
+                    self.message = 'nothing extruded yet: no extruder retracting'
+                else:
+                    self.run('JOB_REQUEST ACTION=extrude LENGTH=%d' % (mm,), 'extruder %+d mm' % (mm,))
                 return True
         if inside(LW_DONE, x, y):
             if j.get('name') == 'calibration':
@@ -2071,9 +2075,10 @@ class Screen:
         for mm, r in LW_P3:
             off = mm < 0 and j.get('gripped')
             self.button(d, r, '%+d' % (mm,), (60, 60, 66) if off else (ACC if mm > 0 else (150, 90, 30)))
-        d.text((24, 278), 'printer extruder', font=self.f_small, fill=DIM)
+        d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
         for mm, r in LW_EXT:
-            self.button(d, r, '+%d' % (mm,))
+            off = mm < 0 and not j.get('gripped')
+            self.button(d, r, '%+d' % (mm,), (60, 60, 66) if off else (ACC if mm > 0 else (150, 90, 30)))
         self.button(d, LW_DONE, 'Colour seen' if cal else 'Loaded', (40, 140, 70))
     def touch_job(self, kind, x, y):
         if kind != 'tap':

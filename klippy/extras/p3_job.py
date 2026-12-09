@@ -967,16 +967,16 @@ class P3Job:
             length = max(length, -room)
         self.push_extra += length
     cmd_JOB_REQUEST_help = "Loading wizard on the screen, for the printer host: JOB_REQUEST ACTION=extrude|color_seen|loaded" \
-                           " [LENGTH=<mm>]"
+                           " [LENGTH=<mm>, negative: the extruder retracts]"
     def cmd_JOB_REQUEST(self, gcmd):
         if self.state != 'loading' or self.loaded:
             raise gcmd.error("JOB_REQUEST: only while the job waits for loading (job %s)" % (self.state,))
         action = gcmd.get('ACTION').lower()
         if action not in ('extrude', 'color_seen', 'loaded'):
             raise gcmd.error("JOB_REQUEST: ACTION must be extrude, color_seen or loaded")
-        length = gcmd.get_float('LENGTH', 0., minval=0., maxval=200.)
-        if action == 'extrude' and length <= 0.:
-            raise gcmd.error("JOB_REQUEST: extrude needs LENGTH")
+        length = gcmd.get_float('LENGTH', 0., minval=-50., maxval=200.)
+        if action == 'extrude' and abs(length) < 0.01:
+            raise gcmd.error("JOB_REQUEST: extrude needs LENGTH (negative: the extruder retracts)")
         self.req_seq += 1
         self.requests = (self.requests + [[self.req_seq, action, length]])[-5:]
         self.req_msg = ''
