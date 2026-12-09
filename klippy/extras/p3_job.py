@@ -708,8 +708,8 @@ class P3Job:
     cmd_JOB_SYNC_help = "Printer plan position (filament consumed since the print start): JOB_SYNC E=<mm>"
     def cmd_JOB_SYNC(self, gcmd):
         e = gcmd.get_float('E')
-        if not self.loaded or self.state not in ACTIVE:
-            return
+        if not self.loaded or self.state not in ACTIVE + ('ended', 'aborted', 'error'):
+            return                          # (after the end: purges before JOB_UNLOAD still count)
         now = self.reactor.monotonic()
         if self.last_e is not None and e < self.last_e - 50.:
             self.warnings['sync'] = "E went back %.1f mm" % (self.last_e - e,)
