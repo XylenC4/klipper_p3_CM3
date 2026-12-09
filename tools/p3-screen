@@ -163,13 +163,15 @@ LW_P3 = [(-50, (24, 202, 136, 266)), (-10, (146, 202, 258, 266)), (-2, (268, 202
 LW_EXT = [(-10, (24, 304, 92, 376)), (-2, (98, 304, 166, 376)), (2, (172, 304, 240, 376)),
           (10, (246, 304, 314, 376)), (50, (320, 304, 388, 376))]
 LW_DONE = (396, 304, 556, 376)
-LW_HEAT = (24, 202, 300, 266)              # step 6: heat the nozzle (P3 row is not needed any more)
+LW_HEAT = (24, 202, 300, 266)
+LW_GRIP = (172, 304, 556, 376)             # step 5: Gripped (right of the grab test -1 / +1)              # step 6: heat the nozzle (P3 row is not needed any more)
 # printer link calibration wizard (before the job): filament type, purge, splice settings, tube length
 CW_MATS = [('PLA', 210), ('PETG', 240), ('ABS', 250), ('ASA', 255)]
 CW_MAT_BTNS = [(24 + k * 190, 200, 24 + k * 190 + 176, 270) for k in range(4)]
 CW_IN_A, CW_IN_B = (24, 300, 280, 376), (300, 300, 556, 376)
 CW_NEXT = (576, 300, W - 24, 376)
 CW_LEFT = (24, 300, 300, 376)
+CW_PURGED = (396, 304, W - 24, 376)        # purge page: Done, nozzle off (right of the extruder buttons)
 CW_ROWS = [('heat', 'heat', 140), ('compression', 'compression', 196), ('cooling', 'cooling', 252)]
 CW_TUBE = ([(mm, (24 + k * 190, 212, 24 + k * 190 + 180, 276)) for k, mm in enumerate((-250, -100, -50, -10))] +
            [(mm, (24 + k * 133, 304, 24 + k * 133 + 125, 376)) for k, mm in enumerate((10, 50, 100, 250))])
@@ -2088,7 +2090,7 @@ class Screen:
                     self.lw_enc = j.get('encoder')
                     self.request('ACTION=grab_test LENGTH=%d' % (mm,), 'grab test %+d mm' % (mm,))
                     return True
-            if inside(LW_DONE, x, y):
+            if inside(LW_GRIP, x, y):
                 self.run('JOB_FEED GRIPPED=1', 'gripped')
                 return True
             return False
@@ -2144,7 +2146,7 @@ class Screen:
             d.text((24, 278), 'grab test: extruder -1 / +1 mm, watch the encoder', font=self.f_small, fill=DIM)
             for k, mm in ((0, -1), (1, 1)):
                 self.button(d, LW_EXT[k][1], '%+d' % (mm,), (150, 90, 30) if mm < 0 else ACC)
-            self.button(d, (LW_EXT[2][1][0], LW_DONE[1], LW_DONE[2], LW_DONE[3]), 'Gripped', (40, 140, 70))
+            self.button(d, LW_GRIP, 'Gripped', (40, 140, 70))
             return
         hot = self.nozzle_hot()
         self.button(d, LW_HEAT, 'Heat nozzle %d C' % (self.wizard_temp(),), (60, 60, 66) if hot else (190, 90, 30))
@@ -2198,7 +2200,7 @@ class Screen:
                 if inside(r, x, y):
                     self.request('ACTION=extrude LENGTH=%d' % (mm,), 'extruder %+d mm' % (mm,))
                     return
-            if inside(CW_NEXT, x, y):
+            if inside(CW_PURGED, x, y):
                 self.request('ACTION=cool', 'nozzle off')
                 cw['step'] = 'splice'
         elif st == 'splice':
@@ -2257,7 +2259,7 @@ class Screen:
             d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
             for mm, r in LW_EXT:
                 self.button(d, r, '%+d' % (mm,), ACC if mm > 0 else (150, 90, 30))
-            self.button(d, (LW_DONE[0], 304, CW_NEXT[2], 376), 'Done: nozzle off', (40, 140, 70))
+            self.button(d, CW_PURGED, 'Done: nozzle off', (40, 140, 70))
         elif st == 'splice':
             d.text((24, 114), 'offsets in steps (0 = default), kept for %s -> %s' % (cw['mat'], cw['mat']), font=self.f_small, fill=DIM)
             for key, label, y0 in CW_ROWS:
