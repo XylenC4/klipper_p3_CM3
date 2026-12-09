@@ -171,7 +171,8 @@ CW_IN_A, CW_IN_B = (24, 300, 280, 376), (300, 300, 556, 376)
 CW_NEXT = (576, 300, W - 24, 376)
 CW_LEFT = (24, 300, 300, 376)
 CW_ROWS = [('heat', 'heat', 140), ('compression', 'compression', 196), ('cooling', 'cooling', 252)]
-CW_TUBE = [(-100, (24, 220, 150, 284)), (-10, (160, 220, 286, 284)), (10, (514, 220, 640, 284)), (100, (650, 220, W - 24, 284))]             # colour seen (calibration) / loaded (manual load)
+CW_TUBE = [(-250, (24, 220, 150, 284)), (-10, (160, 220, 286, 284)), (10, (514, 220, 640, 284)), (250, (650, 220, W - 24, 284))]
+CW_TUBE_RANGE = (200, 1000)                # mm, P3 outlet -> extruder (estimate)             # colour seen (calibration) / loaded (manual load)
 JOB_ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending', 'unloading')
 SEG_COL = [(66, 133, 244), (234, 67, 53), (251, 188, 5), (52, 168, 83), (171, 71, 188), (0, 172, 193),
            (255, 112, 67), (158, 157, 36)]  # per input (not the filament colour)
@@ -353,7 +354,7 @@ class Screen:
         self.pressed = None
         self.last_frame = None
         self.page = 'main'
-        self.cw = {'step': 'mat', 'a': 1, 'b': 2, 'mat': 'PLA', 'temp': 210, 'tube': 1300,
+        self.cw = {'step': 'mat', 'a': 1, 'b': 2, 'mat': 'PLA', 'temp': 210, 'tube': 550,
                    'heat': 0., 'compression': 0., 'cooling': 0.}
         self.lw_enc = None                  # grab test: encoder when the last extruder +-1 mm was sent
         self.cal_points = []
@@ -2214,7 +2215,7 @@ class Screen:
         elif st == 'tube':
             for mm, r in CW_TUBE:
                 if inside(r, x, y):
-                    cw['tube'] = max(200, min(3000, cw['tube'] + mm))
+                    cw['tube'] = max(CW_TUBE_RANGE[0], min(CW_TUBE_RANGE[1], cw['tube'] + mm))
                     return
             if inside(CW_NEXT, x, y):
                 # 4: the P3 pushes the tip to 50 mm before the tube end (the estimate), the rest by hand
