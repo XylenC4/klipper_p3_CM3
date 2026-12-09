@@ -66,6 +66,9 @@ class P3Job:
         self.max_to_encoder = config.getfloat('max_to_encoder', 1400., above=0.)
         self.max_fill = config.getfloat('max_fill', 400., above=0.)
         self.buffer_capacity = config.getfloat('buffer_capacity', 250., above=0.)
+        # plan end (complete plan, no joint left): the buffer holds only what the rest of the print needs plus
+        # this, so the end retraction (out of the extruder, back into the buffer) does not overfill it
+        self.end_reserve = config.getfloat('end_reserve', 40., minval=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
@@ -99,7 +102,7 @@ class P3Job:
         self.printer.register_event_handler('p3_touch:event', self._touch)
         self.timer = self.reactor.register_timer(self._monitor)
         gcode = self.printer.lookup_object('gcode')
-        for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_FEED', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
+        for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
@@ -130,7 +133,8 @@ class P3Job:
         self.end_request = False
         self.task_running = False
         self.ref = None                 # buffer level reference {'level', 'head', 'enc'}
-        self.events = []                # buffer references [{'t', 'e', 'f', 'used', 'kind'}]
+        self.events = []                # buffer references [{'id', 't', 'e', 'f', 'used', 'kind', 'exact'}]
+        self.ref_seq = 0                # reference ids (JOB_REF)
         self.calibrating = False        # a buffer_min calibration runs (drain, then refill to buffer_max)
         self.cal_last_e = None          # E of the last buffer_min reference
         self.cal_retry_e = None         # after a cancelled one: not before this E
@@ -305,8 +309,11 @@ class P3Job:
             return
         self._reference(t, f, 'max')
     def _reference(self, t, f, kind):
+        # E at t estimated from the syncs; the printer host answers with its exact E at t (JOB_REF)
         e = self._e_at(t) if self.loaded else None
-        ev = {'t': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False, 'kind': kind}
+        self.ref_seq += 1
+        ev = {'id': self.ref_seq, 't': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False,
+              'kind': kind, 'exact': False}
         if e is not None:
             self._add_event(ev)
         else:
@@ -423,6 +430,23 @@ class P3Job:
             return
         ev['used'] = True
         self.events.append(ev)
+        self.warnings.pop('outlier', None)
+        self._fit()
+    def _correct_event(self, ev, e):
+        # the printer's E at the reference time replaces the estimate in place (the fit window order stays):
+        # refit without the point, check it against that fit, then add it
+        ev['e'] = round(e, 2)
+        ev['exact'] = True
+        ev['used'] = False
+        ev.pop('outlier', None)
+        self._fit()
+        fit = self.fit
+        if fit is not None and abs(ev['f'] - (fit['a'] * ev['e'] + fit['b'])) > self.outlier:
+            ev['outlier'] = True
+            self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
+                ev['f'] - (fit['a'] * ev['e'] + fit['b']),)
+            return
+        ev['used'] = True
         self.warnings.pop('outlier', None)
         self._fit()
     def _fit(self):
@@ -653,6 +677,21 @@ class P3Job:
             # keep the buffer full, cut where the plan says
             level = self._level()
             room = self._buf_max() - level
+            end_room = self._end_room(level)
+            if end_room is not None:
+                if end_room > self.refill_margin:
+                    self._set('refill', 'plan end: buffer %.0f mm below what the print still needs' % (end_room,))
+                    cond, seen = self._max_cond()
+                    head0 = sp.head
+                    moved, at = self._feed(end_room, self.refill_speed, cond)
+                    if at is not None:
+                        self._max_event(head0, at, seen, moved)
+                    self.calibrating = False
+                    continue
+                self.inp.busy = 0
+                self._set('wait', 'plan end: buffer holds the rest of the print')
+                self._sleep(0.2)
+                continue
             if R is not None and R <= room + 0.5:
                 self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,))
                 self._feed(R, self.refill_speed)
@@ -684,6 +723,16 @@ class P3Job:
             self._set('wait', 'buffer full' if self.state != 'loading'
                       else 'waiting for the printer to load')
             self._sleep(0.2)
+    def _end_room(self, level):
+        # plan end: how far the buffer is below the rest of the print + end_reserve (None: not the plan end, or
+        # the rest needs a full buffer anyway)
+        if (not self.plan_complete or self.last_e is None or level is None or self.calibrating
+                or self._next_joint() is not None):
+            return None
+        need = self.scale * max(0., self._plan_total() - self.last_e) + self._buf_min() + self.end_reserve
+        if need >= self._buf_max():
+            return None
+        return need - level
     def _splice_next(self, nj):
         inp, sp = self.inp, self.sp
         c_target, b, J = nj
@@ -842,12 +891,18 @@ class P3Job:
         self.last_e = 0.
         self.state = 'running'
         gcmd.respond_info("JOB: loaded, string at the nozzle %.1f mm from the tip" % (self.n0,))
-    cmd_JOB_SYNC_help = "Printer plan position (filament consumed since the print start): JOB_SYNC E=<mm>"
+    cmd_JOB_SYNC_help = ("Printer plan position (filament consumed since the print start): JOB_SYNC E=<mm>"
+                         " [T=<time of E on this host's clock>]")
     def cmd_JOB_SYNC(self, gcmd):
         e = gcmd.get_float('E')
+        t = gcmd.get_float('T', None)
         if not self.loaded or self.state not in ACTIVE + ('ended', 'aborted', 'error'):
             return                          # (after the end: purges before JOB_UNLOAD still count)
         now = self.reactor.monotonic()
+        if t is not None and now - 10. < t <= now + 0.05:
+            now = min(t, now)               # the printer host knows when it read E (clock offset measured there)
+        if self.syncs and now <= self.syncs[-1][0]:
+            return
         if self.last_e is not None and e < self.last_e - 50.:
             self.warnings['sync'] = "E went back %.1f mm" % (self.last_e - e,)
         self.syncs.append((now, e))
@@ -855,6 +910,16 @@ class P3Job:
         self.last_e = e
         if not self.enc_track or e - self.enc_track[-1][0] >= 10.:
             self.enc_track = (self.enc_track + [[round(e, 1), round(self._enc(), 1)]])[-200:]
+    cmd_JOB_REF_help = "The printer's E at a buffer reference (status ref_pending): JOB_REF ID=<id> E=<mm>"
+    def cmd_JOB_REF(self, gcmd):
+        rid = gcmd.get_int('ID')
+        e = gcmd.get_float('E')
+        for ev in reversed(self.events):
+            if ev.get('id') == rid:
+                if not ev['exact']:
+                    logging.info("p3_job: buffer reference %d: E %s -> %.2f (printer)", rid, ev['e'], e)
+                    self._correct_event(ev, e)
+                return
     cmd_JOB_FEED_help = "While the job waits for loading: push the tip further out: JOB_FEED LENGTH=<mm>"
     def cmd_JOB_FEED(self, gcmd):
         if self.state != 'loading' or self.loaded:
@@ -1025,6 +1090,8 @@ class P3Job:
             usable = level - self._buf_min()
             if self.calibrating and self._cal_refill_ok(level):
                 usable = max(usable, cap['buffer_usable'])
+            elif self._end_room(level) is not None:
+                usable = max(usable, cap['buffer_usable'])      # plan end: no splice, refills when needed
         margin = None
         if usable is not None:
             if self.rate > 0.05:
@@ -1053,6 +1120,9 @@ class P3Job:
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
             'ref_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
+            'ref_pending': [[x['id'], round(x['t'], 3)] for x in self.events
+                            if not x['exact'] and x['t'] > eventtime - 30.][-5:],
+            'ref_exact': len([x for x in self.events if x['exact']]),
             'calibration': {'sensor': self.cal_sensor, 'active': self.calibrating, 'count': self.cal_count,
                             'next_in': (None if self.cal_sensor != 'min' or self.last_e is None else round(
                                 max(0., (self.cal_last_e if self.cal_last_e is not None else -1e9)
