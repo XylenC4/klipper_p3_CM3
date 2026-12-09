@@ -42,7 +42,7 @@
 #   JOB_STATUS
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging, math, re
+import logging, random, math, re
 from . import p3_inputs
 
 ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending')
@@ -94,6 +94,14 @@ class P3Job:
             vals = config.getfloatlist(opt, count=3)
             self.pairs[opt[len('pair_'):]] = tuple(vals)
         self.inp = self.sp = self.cutter = self.usage = None
+        # screen wizard -> printer host: [id, action, {param: value}], answered with JOB_REQUEST_DONE; the
+        # session token changes with every start of this side (the host keeps the ids it handled per session)
+        self.requests = []
+        self.req_seq = 0
+        self.req_msg = ''
+        self.req_session = '%08x' % (random.getrandbits(32),)
+        self.host_info = {}             # the printer host's nozzle data (JOB_HOST), for the screen
+        self.host_seen = None
         self.segments = []              # [[input (0-based), length E]]
         self.plan_complete = False
         self._reset_job()
@@ -103,7 +111,7 @@ class P3Job:
         self.timer = self.reactor.register_timer(self._monitor)
         gcode = self.printer.lookup_object('gcode')
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
-                    'JOB_REQUEST_DONE', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
+                    'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
@@ -156,10 +164,7 @@ class P3Job:
         self.enc_zeroed = False         # the encoder is zeroed once, before the tip reaches it
         self.fill_start = None
         self.push_extra = 0.            # loading: mm still to push (> 0) or to retract (< 0)
-        self.gripped = False            # loading: the printer's extruder holds the tip (no more retracting)
-        self.requests = []              # loading wizard on the screen: [id, action, length] for the printer host
-        self.req_seq = 0
-        self.req_msg = ''               # the printer host's answer to the last request
+        self.gripped = False            # loading: the printer's extruder holds the tip (refill from now on)
         self.load_out_job = self.load_out
         self.shift = 0.
     # stop request from the screen while the job moves something
@@ -670,14 +675,18 @@ class P3Job:
                     elif R is None or moved < R - 0.5:
                         self._fail("buffer_max not reached within %.0f mm" % (self.max_fill,))
                 elif self.state == 'loading' and ph[1] < 0.:
-                    # retract (loading wizard): the string goes back, never behind the load_out position
+                    # back (loading wizard): the free tip moves back only once the buffer loop is short: the drive
+                    # retracts until the encoder sees the tip back by `back` mm (at most the loop + back), never
+                    # behind the load_out position
                     back = min(-ph[1], max(0., self._enc() - self.load_out_job))
                     self.push_extra = 0.
                     if back > 0.05:
-                        self._set('push', 'retracting the tip %.0f mm' % (back,))
+                        self._set('push', 'tip back %.0f mm' % (back,))
                         self._check_stop()
                         self.inp.busy = self.cur + 1
-                        self.sp._sync(-back, self.feed_speed)
+                        goal = self._enc() - back
+                        self.sp._sync(-(back + self.buffer_capacity), self.feed_speed,
+                                      cond=lambda: self._enc() <= goal + 0.2)
                         inp._settle()
                     self._set('loading', 'waiting for the printer to load')
                 elif self.state == 'loading':
@@ -693,6 +702,11 @@ class P3Job:
                     if R is None or R >= ph[1]:
                         self.state = 'loading'
                         self._set('loading', 'waiting for the printer to load')
+                continue
+            if self.state == 'loading' and not self.gripped:
+                # the tip is free: feeding would push it out, not fill the buffer
+                self.inp.busy = 0
+                self._sleep(0.2)
                 continue
             # running: buffer calibration on buffer_min when due and no splice comes soon
             if self._cal_due():
@@ -966,25 +980,43 @@ class P3Job:
                                  % (self.load_out_job,))
             length = max(length, -room)
         self.push_extra += length
-    cmd_JOB_REQUEST_help = "Loading wizard on the screen, for the printer host: JOB_REQUEST ACTION=extrude|color_seen|loaded" \
-                           " [LENGTH=<mm>, negative: the extruder retracts]"
+    REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'loaded': (), 'heat': ('TEMP',),
+                'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL')}
+    cmd_JOB_REQUEST_help = "Screen wizard -> printer host: JOB_REQUEST ACTION=extrude|grab_test LENGTH=<mm> | color_seen |" \
+                           " loaded | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL="
     def cmd_JOB_REQUEST(self, gcmd):
-        if self.state != 'loading' or self.loaded:
-            raise gcmd.error("JOB_REQUEST: only while the job waits for loading (job %s)" % (self.state,))
         action = gcmd.get('ACTION').lower()
-        if action not in ('extrude', 'color_seen', 'loaded'):
-            raise gcmd.error("JOB_REQUEST: ACTION must be extrude, color_seen or loaded")
-        length = gcmd.get_float('LENGTH', 0., minval=-50., maxval=200.)
-        if action == 'extrude' and abs(length) < 0.01:
-            raise gcmd.error("JOB_REQUEST: extrude needs LENGTH (negative: the extruder retracts)")
+        if action not in self.REQUESTS:
+            raise gcmd.error("JOB_REQUEST: ACTION must be one of %s" % (', '.join(sorted(self.REQUESTS)),))
+        params = {}
+        for k in self.REQUESTS[action]:
+            if k == 'MATERIAL':
+                params[k.lower()] = self._mat_key(gcmd.get(k, 'PLA')).upper()
+            elif k in ('A', 'B'):
+                params[k.lower()] = gcmd.get_int(k, minval=1, maxval=8)
+            elif k == 'LENGTH':
+                params['length'] = gcmd.get_float(k, minval=-50., maxval=200.)
+            elif k == 'TEMP':
+                params['temp'] = gcmd.get_float(k, minval=0., maxval=320.)
+            else:
+                params[k.lower()] = gcmd.get_float(k, minval=0., maxval=3000.)
+        if action in ('extrude', 'grab_test') and abs(params['length']) < 0.01:
+            raise gcmd.error("JOB_REQUEST: %s needs LENGTH (negative: the extruder retracts)" % (action,))
+        if action == 'calibrate' and self.state not in ('idle', 'done'):
+            raise gcmd.error("JOB_REQUEST: calibrate only without a job (job %s)" % (self.state,))
         self.req_seq += 1
-        self.requests = (self.requests + [[self.req_seq, action, length]])[-5:]
+        self.requests = (self.requests + [[self.req_seq, action, params]])[-5:]
         self.req_msg = ''
-    cmd_JOB_REQUEST_DONE_help = "The printer host handled a loading request: JOB_REQUEST_DONE ID=<id> [MSG=<text>]"
+    cmd_JOB_REQUEST_DONE_help = "The printer host handled a screen request: JOB_REQUEST_DONE ID=<id> [MSG=<text>]"
     def cmd_JOB_REQUEST_DONE(self, gcmd):
         rid = gcmd.get_int('ID')
         self.requests = [r for r in self.requests if r[0] != rid]
         self.req_msg = gcmd.get('MSG', '')
+    cmd_JOB_HOST_help = "The printer host's nozzle data for the screen: JOB_HOST NOZZLE= TARGET= MIN= PRINTING=0|1"
+    def cmd_JOB_HOST(self, gcmd):
+        self.host_info = {'nozzle': gcmd.get_float('NOZZLE', None), 'target': gcmd.get_float('TARGET', None),
+                          'min': gcmd.get_float('MIN', None), 'printing': bool(gcmd.get_int('PRINTING', 0))}
+        self.host_seen = self.reactor.monotonic()
     cmd_JOB_SHIFT_help = "The printer extruded E mm outside the plan (macros): the joints not cut yet move by it:" \
                          " JOB_SHIFT E=<mm>"
     def cmd_JOB_SHIFT(self, gcmd):
@@ -1184,7 +1216,8 @@ class P3Job:
                             if not x['exact'] and x['t'] > eventtime - 30.][-5:],
             'ref_exact': len([x for x in self.events if x['exact']]),
             'push_pending': round(self.push_extra, 1), 'gripped': self.gripped, 'load_out': self.load_out_job,
-            'requests': self.requests, 'request_msg': self.req_msg,
+            'requests': self.requests, 'request_msg': self.req_msg, 'request_session': self.req_session,
+            'host': dict(self.host_info, age=None if self.host_seen is None else round(eventtime - self.host_seen, 1)),
             'calibration': {'sensor': self.cal_sensor, 'active': self.calibrating, 'count': self.cal_count,
                             'next_in': (None if self.cal_sensor != 'min' or self.last_e is None else round(
                                 max(0., (self.cal_last_e if self.cal_last_e is not None else -1e9)
