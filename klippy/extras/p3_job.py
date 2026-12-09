@@ -734,8 +734,9 @@ class P3Job:
             self._sleep(0.2)
     def _end_room(self, level):
         # plan end: how far the buffer is below the rest of the print + end_reserve (None: not the plan end, or
-        # the rest needs a full buffer anyway)
-        if (not self.plan_complete or self.last_e is None or level is None or self.calibrating
+        # the rest needs a full buffer anyway). Also after a buffer_min calibration there (its reference still
+        # counts for the scale saved for the next print; refilling to full would overfill at the end retraction)
+        if (not self.plan_complete or self.last_e is None or level is None
                 or self._next_joint() is not None):
             return None
         need = self.scale * max(0., self._plan_total() - self.last_e) + self._buf_min() + self.end_reserve
