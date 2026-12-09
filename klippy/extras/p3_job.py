@@ -152,6 +152,7 @@ class P3Job:
         self.splice_started = None
         self.splices = 0
         self.tip_at_encoder = None
+        self.enc_zeroed = False         # the encoder is zeroed once, before the tip reaches it
         self.fill_start = None
         self.push_extra = 0.
         self.load_out_job = self.load_out
@@ -640,7 +641,15 @@ class P3Job:
                 dist = ph[1] if R is None else min(ph[1], R)
                 if what == 'encoder':
                     self._set('feed', 'tip to the encoder')
-                    inp.encoder.offset_steps = inp.encoder.steps
+                    if not self.enc_zeroed:
+                        inp.encoder.offset_steps = inp.encoder.steps
+                        self.enc_zeroed = True
+                    elif self._enc() >= 0.5:
+                        # a splice interrupted this phase and moved the tip onto the wheel (compression): it
+                        # counted already, zeroing again would lose that
+                        inp._settle()
+                        self.tip_at_encoder = round(sp.head - self._enc(), 1)
+                        continue
                     moved, at = self._feed(dist, self.feed_speed, ph[2])
                     if at is not None or self._enc() >= 0.5:
                         inp._settle()
