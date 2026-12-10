@@ -12,8 +12,11 @@
 # n0 = string at the nozzle when the print starts (lead, e.g. purged while loading). Joint k (between
 # segment k and k+1, cumulative plan length J_k) is cut at c = n0 + a * J_k.
 #
-# Buffer: refilled up to buffer_max whenever its level estimate (last buffer reference + drive mm
-# - encoder mm) is refill_margin below the max, so every splice starts with an (almost) full buffer.
+# Buffer: never filled up while printing. Refilled up to buffer_max - full_margin whenever its level estimate
+# (last buffer reference + drive mm - encoder mm) is refill_margin below that. Before a cut the level is kept
+# splice_push below it: cut, align and the post-splice moves push the cut piece that far into the buffer
+# (the printer may stand still meanwhile). The print's end: a last cut end_out mm past the plan (the part that
+# sticks out after the print), the cut piece pushed out of the P3 only as far as the buffer has room.
 # Calibration (calibration_sensor):
 #   min (default): every calibration_interval mm of E the P3 stops feeding and lets the printer drain the
 #     buffer down to buffer_min; the moment it presses is a reference point (printer E, head), taken with
@@ -27,7 +30,7 @@
 #
 # Commands (all answer at once, the work runs in the background):
 #   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
-#   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [LOAD_OUT=<mm>] [NAME=<id>]
+#   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [LOAD_OUT=<mm>] [END_OUT=<mm>] [NAME=<id>]
 #   JOB_LOADED [NOZZLE=<c>] | [PATH=<encoder to nozzle mm>]   tip loaded, the print starts at E=0
 #   JOB_SYNC E=<consumed mm>                                  printer plan position (also the heartbeat)
 #   JOB_FEED LENGTH=<mm>                                      while loading: push the tip further out
@@ -72,6 +75,15 @@ class P3Job:
         # while loading (gripped) the buffer is kept load_reserve below buffer_max, both ways (the P3 takes
         # back what the extruder's back buttons push into it)
         self.load_reserve = config.getfloat('load_reserve', 30., minval=0.)
+        # printing: refill target full_margin below buffer_max (the max sensor only as a stop; calibration_sensor
+        # max needs its edges and refills up to it); the string past the plan end that the last cut leaves
+        self.full_margin = config.getfloat('full_margin', 10., minval=0.)
+        self.end_out = config.getfloat('end_out', 100., minval=0.)
+        # the last approach mm of a refill fill the buffer at approach_speed (feed = that + the printer's rate):
+        # the drive queues ~0.7 s ahead, so the buffer fills on past the buffer_max sensor by fill speed x 0.7 s
+        # (15 mm/s: ~10 mm, beyond full)
+        self.approach = config.getfloat('approach', 30., minval=0.)
+        self.approach_speed = config.getfloat('approach_speed', 4., above=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
@@ -143,6 +155,10 @@ class P3Job:
         self.cur = None                 # input running through the blade
         self.paused = False
         self.end_request = False
+        self.splice_head0 = None        # drive head when the current splice started (its push progress)
+        self.end_cut = None             # None | 'push' (last cut made, piece leaving the P3) | 'done'
+        self.end_left = 0.              # mm the cut piece still has to move to leave the outgoing gear
+        self.end_trig = None            # the input's home_1 trigger after the last cut (parked once clear)
         self.task_running = False
         self.ref = None                 # buffer level reference {'level', 'head', 'enc'}
         self.events = []                # buffer references [{'id', 't', 'e', 'f', 'used', 'kind', 'exact'}]
@@ -169,6 +185,7 @@ class P3Job:
         self.push_extra = 0.            # loading: mm still to push (> 0) or to retract (< 0)
         self.gripped = False            # loading: the printer's extruder holds the tip (refill from now on)
         self.load_out_job = self.load_out
+        self.end_out_job = self.end_out
         self.shift = 0.
     # stop request from the screen while the job moves something
     def _touch(self, ev):
@@ -184,6 +201,28 @@ class P3Job:
     def _blade_c(self):
         sp = self.sp
         return sp.head - self._geo('cutter_blade', -20.6) - sp.kerf / 2.
+    def _fill_target(self):
+        # printing: the level the refill aims at (never the full buffer)
+        if self.cal_sensor == 'max':
+            return self._buf_max()
+        return self._buf_max() - self.full_margin
+    def _splice_push(self):
+        # how far a splice pushes the cut piece into the buffer: align (tail -> splice_at) + the post-splice moves
+        sp = self.sp
+        tail = self._geo('cutter_blade', -20.6) + sp.kerf / 2.
+        return max(0., sp.splice_at - tail) + sum(d * f for _, d, f in sp.moves)
+    def _cut_reserve(self, last=False):
+        # room the cut needs: a splice pushes splice_push; the last cut only home_1 clear (the input parks), the
+        # rest of its piece goes out as the printer makes room
+        if not last:
+            return self._splice_push()
+        return max(0., -(self._geo('cutter_blade', -20.6) + self.sp.kerf / 2.)) + 5.
+    def _end_cut_c(self):
+        # string coordinate of the last cut: end_out past the plan end (None: plan open, joints left, done)
+        if (not self.plan_complete or self.end_cut is not None or self.end_out_job <= 0.
+                or self.joints_made < len(self._joint_targets())):
+            return None
+        return self._target_c(self._plan_total()) + self.end_out_job
     def _buf_max(self):
         return self._geo('buffer_max_on', 114.)
     def _buf_min(self):
@@ -288,7 +327,24 @@ class P3Job:
         r = self.ref
         if r is None:
             return None
-        return r['level'] + (self.sp.head - r['head']) - (self._enc() - r['enc'])
+        lv = r['level'] + (self.sp.head - r['head']) - (self._enc() - r['enc'])
+        # never against the sensors: buffer_max pressed = at least its level, buffer_min pressed = at most its
+        # level (the estimate drifts with encoder slips or a free tip that did not move as fed): re-anchored
+        # (printing only, buffer_max mode also while loading: in buffer_min mode the first start calibration
+        # measures the path while loading, a re-anchored level there moves the drain and spoils it)
+        if self.state != 'running' and not (self.state == 'loading' and self.cal_sensor == 'max'):
+            return lv
+        try:
+            if lv < self._buf_max() - 2. and self._pressed(self.inp.btn_buffer_max):
+                lv = self._buf_max()
+            elif lv > self._buf_min() + 2. and self._pressed(self.inp.btn_buffer_min):
+                lv = self._buf_min()
+            else:
+                return lv
+        except Exception:
+            return lv
+        self.ref = {'level': lv, 'head': self.sp.head, 'enc': self._enc()}
+        return lv
     def _max_cond(self):
         # rising buffer_max edge during a feed: remember where (head counted by the move itself, see _feed)
         btn = self.inp.btn_buffer_max
@@ -506,7 +562,8 @@ class P3Job:
             elif self.min_since is None:
                 self.min_since = eventtime
             # a calibration presses buffer_min on purpose (the refill starts at once)
-            self.starved = self.loaded and low and not (self.calibrating and eventtime - self.min_since < 3.)
+            self.starved = (self.loaded and low and self.end_cut is None
+                            and not (self.calibrating and eventtime - self.min_since < 3.))
             if self.starved:
                 self.warnings['starved'] = "buffer empty: the printer pulls against the P3"
             else:
@@ -645,17 +702,31 @@ class P3Job:
         while True:
             self._check_stop()
             if self.end_request:
+                if self.end_cut == 'done':
+                    self._finish_idle()
+                    return
                 self.state = 'ended'
-                self._set('ended', 'job over: JOB_UNLOAD retracts the string')
+                self._set('ended', 'job over: JOB_CUTOFF cuts the string off' if self.end_cut is None
+                          else 'job over: JOB_CUTOFF pushes the cut piece out')
                 return
             if self.paused and self.state in ('running', 'loading', 'paused'):
                 self._sleep(0.3)
+                continue
+            if self.end_cut is not None:
+                self._end_push_step()
                 continue
             nj = self._next_joint()
             R = nj[0] - self._blade_c() if nj else None
             if R is not None and R <= 0.3:
                 self._splice_next(nj)
                 continue
+            if R is None and self.state == 'running':
+                ce = self._end_cut_c()
+                if ce is not None:
+                    R = ce - self._blade_c()
+                    if R <= 0.3:
+                        self._last_cut()
+                        continue
             ph = self._phase_target()
             if ph is not None:
                 what = ph[0]
@@ -722,15 +793,22 @@ class P3Job:
             level = self._level()
             if self.state == 'loading':
                 # gripped: the buffer load_reserve below full, in both directions (the extruder may go back)
+                # (a cut only with room for the splice's push)
                 target = self._buf_max() - self.load_reserve
+                # (the cut: its push must fit under the fill level; the drain brings it back to the loading level)
+                cut_room = None if level is None else self._fill_target() - self._splice_push() - level
                 if level is not None and level > target + 10.:
                     self._drain(level - target)
-                elif level is not None and level < target - 10.:
-                    lim = target - level if R is None else min(target - level, R)
+                elif R is not None and cut_room is not None and R <= cut_room + 0.5:
+                    self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,))
+                    self._feed(R, self.refill_speed)
+                elif level is not None and level < target - 10. and (R is None or R > target - level
+                                                                      or cut_room > 1.):
+                    lim = target - level
+                    if R is not None and R <= lim:
+                        lim = cut_room
                     self._set('refill', 'buffer %.0f mm below the loading level' % (target - level,))
                     self._feed(lim, self.refill_speed)
-                elif R is not None and level is not None and R <= max(0., target - level) + 0.5:
-                    self._feed(R, self.refill_speed)
                 else:
                     self.inp.busy = 0
                     self._set('loading', 'waiting for the printer to load')
@@ -743,11 +821,13 @@ class P3Job:
                     self._calibrate_min()
                     continue
                 self.cal_skipped = why
-            # keep the buffer full, cut where the plan says
+            # keep the buffer below full, with room for the next splice's push, cut where the plan says
             level = self._level()
-            room = self._buf_max() - level
+            target = self._fill_target()
+            room = target - level
+            cut_room = room - self._cut_reserve(last=self._next_joint() is None)
             end_room = self._end_room(level)
-            if end_room is not None:
+            if end_room is not None and R is None:
                 if end_room > self.refill_margin:
                     self._set('refill', 'plan end: buffer %.0f mm below what the print still needs' % (end_room,))
                     cond, seen = self._max_cond()
@@ -761,21 +841,49 @@ class P3Job:
                 self._set('wait', 'plan end: buffer holds the rest of the print')
                 self._sleep(0.2)
                 continue
-            if R is not None and R <= room + 0.5:
-                self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,))
+            if R is not None and R <= cut_room + 0.5:
+                self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,) if self._next_joint()
+                          else 'to the last cut (%.0f mm past the print)' % (self.end_out_job,))
                 self._feed(R, self.refill_speed)
                 continue
+            if R is not None and R <= room + 0.5:
+                # the cut comes within this fill: up to the level the splice's push still fits on
+                if cut_room > self.refill_margin:
+                    self._set('refill', 'buffer %.0f mm below the level before the cut' % (cut_room,))
+                    self._feed(cut_room, self.refill_speed)
+                    continue
+                self.inp.busy = 0
+                self._set('wait', 'room for the splice: the printer uses %.0f mm first' % (R - max(0., cut_room),))
+                self._sleep(0.2)
+                continue
             if room > self.refill_margin:
-                self._set('refill', 'buffer %.0f mm below full' % (room,))
+                self._set('refill', 'buffer %.0f mm below the fill level' % (room,))
                 cond, seen = self._max_cond()
                 head0 = sp.head
                 enc0 = self._enc()
-                lim = room + self.buffer_capacity
+                if self.cal_sensor == 'max':
+                    lim = room + self.buffer_capacity      # up to the buffer_max edge (a reference)
+                else:
+                    lim = room                             # up to the fill level; buffer_max only as a stop
                 if R is not None:
-                    lim = min(lim, R)
-                moved, at = self._feed(lim, self.refill_speed, cond)
+                    lim = min(lim, max(0., R - 1.))        # never up to the cut: that waits for room first
+                # fast up to `approach` below the fill level (estimate), the rest slowly
+                # (calibration_sensor max: every refill ends at the sensor, all of it slowly)
+                fast = 0. if self.cal_sensor == 'max' else max(0., min(lim, room - self.approach))
+                moved, at = self._feed(fast, self.refill_speed, cond) if fast > 0.5 else (0., None)
+                if at is None and lim - moved > 0.05:
+                    # (the buffer fills at approach_speed: the printer's own rate on top)
+                    # (buffer_max mode ends every refill at the sensor: half of it, retractions push in on top)
+                    ap = self.approach_speed * (0.5 if self.cal_sensor == 'max' else 1.)
+                    slow = min(self.refill_speed, ap + max(0., self.rate))
+                    m2, a2 = self._feed(lim - moved, slow, cond)
+                    if a2 is not None:
+                        at = moved + a2
+                    moved += m2
                 if at is not None:
                     self._max_event(head0, at, seen, moved)
+                    self.warnings.pop('feed', None)
+                elif self.cal_sensor != 'max' and moved >= lim - 0.5:
                     self.warnings.pop('feed', None)
                 elif R is None or moved < R - 0.5:
                     # not full: either the printer took it (faster than the feed) or the filament is stuck
@@ -789,7 +897,7 @@ class P3Job:
                     self.calibrating = False
                 continue
             self.inp.busy = 0
-            self._set('wait', 'buffer full' if self.state != 'loading'
+            self._set('wait', 'buffer at the fill level' if self.state != 'loading'
                       else 'waiting for the printer to load')
             self._sleep(0.2)
     def _end_room(self, level):
@@ -800,7 +908,7 @@ class P3Job:
                 or self._next_joint() is not None):
             return None
         need = self.scale * max(0., self._plan_total() - self.last_e) + self._buf_min() + self.end_reserve
-        if need >= self._buf_max():
+        if need >= self._fill_target():
             return None
         return need - level
     def _splice_next(self, nj):
@@ -811,6 +919,7 @@ class P3Job:
         k = self.joints_made + 1
         self.calibrating = False
         self.splice_started = self.reactor.monotonic()
+        self.splice_head0 = self.sp.head
         self._set('cut', 'joint %d: input %d -> %d' % (k, a + 1, b + 1))
         inp.busy = a + 1
         tail, trig = sp._cut(a)
@@ -904,7 +1013,8 @@ class P3Job:
         gcmd.respond_info("JOB: %d segments, %.0f mm planned%s" % (
             len(self.segments), self._plan_total(), " (complete)" if self.plan_complete else ""))
     cmd_JOB_START_help = "Start the print job: JOB_START [MATERIALS=<input>:<name>,...] [LEAD=0] [SCALE=<a>]" \
-                         " [NAME=<id>] (segments from JOB_ADD_SEGMENTS)"
+                         " [LOAD_OUT=<mm>] [END_OUT=<mm>: last cut past the plan, 0 = none] [NAME=<id>]" \
+                         " (segments from JOB_ADD_SEGMENTS)"
     def cmd_JOB_START(self, gcmd):
         if self.state != 'idle':
             raise gcmd.error("JOB_START: job %s" % (self.state,))
@@ -929,6 +1039,8 @@ class P3Job:
         self.scale0 = self.scale
         self.job_name = gcmd.get('NAME', '')
         self.load_out_job = gcmd.get_float('LOAD_OUT', self.load_out, minval=0., maxval=3000.)
+        # END_OUT=0: no last cut (the job runs past its plan, e.g. a calibration; JOB_CUTOFF after it)
+        self.end_out_job = gcmd.get_float('END_OUT', self.end_out, minval=0., maxval=1000.)
         err = self._check_plan()
         if err is not None:
             raise gcmd.error("JOB_START: " + err)
@@ -1117,7 +1229,8 @@ class P3Job:
         gcmd.respond_info("JOB: unloading")
     cmd_JOB_CUTOFF_help = "End of the print without retraction: cut the string at the P3, push the cut" \
                           " piece's tail to the outgoing gear, park the input; the rest stays in the printer and" \
-                          " is pulled out there: JOB_CUTOFF [FORCE=0]"
+                          " is pulled out there: JOB_CUTOFF [FORCE=0] [WAIT=<s>: the printer extrudes meanwhile," \
+                          " the piece goes out as it makes room]"
     def cmd_JOB_CUTOFF(self, gcmd):
         if self.task_running or self.state not in ('ended', 'aborted', 'error'):
             raise gcmd.error("JOB_CUTOFF: job %s%s" % (self.state, ' (busy)' if self.task_running else ''))
@@ -1126,30 +1239,93 @@ class P3Job:
         if self.state != 'ended' and not gcmd.get_int('FORCE', 0, minval=0, maxval=1):
             raise gcmd.error("JOB_CUTOFF: the job ended with '%s' (%s): check the path, then FORCE=1"
                              % (self.state, self.error))
+        wait = gcmd.get_float('WAIT', 0., minval=0., maxval=600.)
         self.error = ''
         self.inp.lock = "the job is cutting off"
-        self._start_task(self._cutoff)
+        self._start_task(lambda: self._cutoff(wait))
         gcmd.respond_info("JOB: cutting off")
-    def _cutoff(self):
+    def _cutoff(self, wait=0.):
+        # after the job (cancel / error, or a job ended before the last cut): cut now, push the piece out as
+        # far as the buffer has room (the printer stands); the rest is pulled out at the printer
         inp, sp = self.inp, self.sp
+        if self.end_cut is None:
+            self.state = 'unloading'
+            a = self.cur
+            inp.busy = a + 1
+            inp._select(a)
+            self._motors(True)
+            self._set('cut', 'cutting input %d off' % (a + 1,))
+            tail, self.end_trig = sp._cut(a)
+            self.end_left = sp.outgoing_gear + sp.grip - tail
+            self.end_cut = 'push'
         self.state = 'unloading'
+        until = self.reactor.monotonic() + wait
+        while self.end_cut == 'push':
+            self._check_stop()
+            if not self._end_push_step(stand=True):
+                if self.reactor.monotonic() >= until:
+                    break
+                self._set('end', 'waiting for the printer to make room (%.0f mm to push)' % (self.end_left,))
+                self._sleep(0.3)
+        if self.end_cut != 'done':
+            # no room left: the piece stays in the P3 (motors off, the printer side pulls it through)
+            self._motors(False)
+            self._finish_idle('cut off: pull the rest out at the printer (the cut piece follows through the P3)'
+                              + ('' if self.end_trig is None else '; input not parked (JOB_RESET after)'))
+            return
+        self._finish_idle()
+    def _last_cut(self):
+        # end_out past the plan end: cut, the piece leaves the P3 while the printer uses it
+        inp, sp = self.inp, self.sp
         a = self.cur
+        self._set('cut', 'last cut, %.0f mm past the print' % (self.end_out_job,))
         inp.busy = a + 1
-        inp._select(a)
-        self._motors(True)
-        tail, trig = sp._cut(a)
-        self._set('push', 'cut piece to the outgoing gear')
-        sp._out(sp.outgoing_gear + sp.grip - tail, sp.out_speed)
-        if self.usage is not None:
-            self.usage.add_length(-sp.grip)
+        tail, self.end_trig = sp._cut(a)
+        self.end_left = sp.outgoing_gear + sp.grip - tail
+        self.end_cut = 'push'
+        logging.info("p3_job: last cut at c %.2f, piece %.1f mm to push out", sp.head - tail, self.end_left)
+    def _end_push_step(self, stand=False):
+        # one step of pushing the last cut piece out (outgoing drive only), never past the fill level.
+        # The input is parked once home_1 is clear. Returns False when nothing could move (stand: the printer
+        # does not use filament, waiting is pointless).
+        inp, sp = self.inp, self.sp
+        if self.end_cut != 'push':
+            if not stand:
+                inp.busy = 0
+                self._set('end', 'last cut done: the rest of the print runs from the buffer')
+                self._sleep(0.3)
+            return False
+        level = self._level()
+        room = self._fill_target() - (level if level is not None else self._fill_target())
+        if room < 2.:
+            if stand:
+                return False
+            inp.busy = 0
+            self._set('end', 'piece end: waiting for room in the buffer (%.0f mm to push)' % (self.end_left,))
+            self._sleep(0.3)
+            return True
+        d = min(room, self.end_left)
+        inp.busy = self.cur + 1
+        self._set('end', 'pushing the cut piece out (%.0f mm left)' % (self.end_left,))
+        sp._out(d, self.refill_speed)
         inp._settle()
-        if self._pressed(inp.btn_home2):
-            self._fail("home_2 still sees filament after pushing the cut piece out")
-        sp._park_input(a, trig)
+        self.end_left -= d
+        if self.end_trig is not None and not self._pressed(inp.btn_home):
+            sp._park_input(self.cur, self.end_trig)
+            self.end_trig = None
+        if self.end_left <= 0.05:
+            if self._pressed(inp.btn_home2):
+                self._fail("home_2 still sees filament after pushing the cut piece out")
+            self.end_cut = 'done'
+            self._motors(False)
+        return True
+    def _finish_idle(self, msg='done: pull the rest out at the printer'):
+        sp = self.sp
         sp.head, sp.joints = 0., []
         self.segments, self.plan_complete = [], False
         self.state = 'idle'
-        self._set('idle', 'cut off: pull the rest out at the printer')
+        self.inp.busy = 0
+        self._set('idle', msg)
         self._motors(False)
     cmd_JOB_ABORT_help = "Stop the job now (heater off, drives stop); the string stays in the path"
     def cmd_JOB_ABORT(self, gcmd):
@@ -1236,6 +1412,7 @@ class P3Job:
                 if J > e:
                     break
         busy = 0.
+        cut_wait = False
         cap = self.capabilities()
         if self.splice_started is not None:
             busy = max(0., cap['splice_time'] - (eventtime - self.splice_started))
@@ -1244,6 +1421,20 @@ class P3Job:
         usable = None
         if level is not None:
             usable = level - self._buf_min()
+            if self.splice_started is not None and self.splice_head0 is not None:
+                # the splice's push (align + post-splice moves) still to come goes into the buffer too
+                usable += max(0., self._splice_push() - (self.sp.head - self.splice_head0))
+            elif self.state == 'running' and self.loaded:
+                # a cut within the current fill: the P3 waits for room (level splice_push below the fill level,
+                # the printer must use filament for it: cut_wait, no pause now), cuts there and splices: through
+                # the splice the printer has that level plus the splice's push = the fill level
+                ce = nj[0] if nj else self._end_cut_c()
+                if ce is not None and self.end_cut is None:
+                    r = ce - self._blade_c()
+                    if r <= self._fill_target() - level + 0.5:
+                        usable = self._fill_target() - self._buf_min() - (0. if nj else self._cut_reserve(True))
+                        busy = cap['splice_time']
+                        cut_wait = True
             if self.calibrating and self._cal_refill_ok(level):
                 usable = max(usable, cap['buffer_usable'])
             elif self._end_room(level) is not None:
@@ -1271,7 +1462,7 @@ class P3Job:
             'materials': {str(k + 1): v for k, v in self.materials.items()},
             'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
-            'margin_s': margin, 'busy_s': round(busy, 1),
+            'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
