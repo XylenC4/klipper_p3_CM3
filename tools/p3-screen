@@ -2127,6 +2127,13 @@ class Screen:
             step = '6  Extrude until the filament is at the nozzle'
         d.text((24, 88), step, font=self.f_mid, fill=FG)
         info = '' if enc is None else 'tip %.0f mm past the P3 encoder' % (enc,)
+        sc = j.get('stored_cal') or {}
+        if not cal and enc is not None and sc:
+            # the printer's stored calibration: how far is left
+            if not gripped:
+                info = 'tip %.0f mm before the extruder gears (stored %.1f)' % (sc['to_extruder'] - enc, sc['to_extruder'])
+            else:
+                info = 'tip %.0f mm before the nozzle (stored %.1f)' % (sc['path'] - enc, sc['path'])
         pend = j.get('push_pending') or 0.
         if abs(pend) > 0.05 or (j.get('step') == 'push'):
             info += ' - moving' + ('' if abs(pend) < 0.05 else ' %+.0f mm' % (pend,))
@@ -2156,7 +2163,7 @@ class Screen:
             return
         hot = self.nozzle_hot()
         self.button(d, LW_HEAT, 'Heat nozzle %d C' % (self.wizard_temp(),), (60, 60, 66) if hot else (190, 90, 30))
-        d.text((320, 222), 'the P3 keeps the buffer full', font=self.f_small, fill=DIM)
+        d.text((320, 222), 'the P3 keeps the buffer 30 mm below full', font=self.f_small, fill=DIM)
         d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
         for mm, r in LW_EXT:
             self.button(d, r, '%+d' % (mm,), (60, 60, 66) if not hot else (ACC if mm > 0 else (150, 90, 30)))

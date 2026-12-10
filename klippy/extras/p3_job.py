@@ -186,6 +186,7 @@ class P3Job:
         self.gripped = False            # loading: the printer's extruder holds the tip (refill from now on)
         self.load_out_job = self.load_out
         self.end_out_job = self.end_out
+        self.stored_cal = None
         self.shift = 0.
     # stop request from the screen while the job moves something
     def _touch(self, ev):
@@ -1019,6 +1020,7 @@ class P3Job:
             len(self.segments), self._plan_total(), " (complete)" if self.plan_complete else ""))
     cmd_JOB_START_help = "Start the print job: JOB_START [MATERIALS=<input>:<name>,...] [LEAD=0] [SCALE=<a>]" \
                          " [LOAD_OUT=<mm>] [END_OUT=<mm>: last cut past the plan, 0 = none] [NAME=<id>]" \
+                         " [TO_EXTRUDER=<mm> PATH=<mm>: the printer's stored calibration, shown while loading]" \
                          " (segments from JOB_ADD_SEGMENTS)"
     def cmd_JOB_START(self, gcmd):
         if self.state != 'idle':
@@ -1046,6 +1048,10 @@ class P3Job:
         self.load_out_job = gcmd.get_float('LOAD_OUT', self.load_out, minval=0., maxval=3000.)
         # END_OUT=0: no last cut (the job runs past its plan, e.g. a calibration; JOB_CUTOFF after it)
         self.end_out_job = gcmd.get_float('END_OUT', self.end_out, minval=0., maxval=1000.)
+        # the printer's stored calibration (encoder -> extruder gears / -> nozzle), shown while loading by hand
+        te = gcmd.get_float('TO_EXTRUDER', None, minval=0., maxval=5000.)
+        pa = gcmd.get_float('PATH', None, minval=0., maxval=5000.)
+        self.stored_cal = None if te is None or pa is None else {'to_extruder': te, 'path': pa}
         err = self._check_plan()
         if err is not None:
             raise gcmd.error("JOB_START: " + err)
@@ -1467,7 +1473,7 @@ class P3Job:
             'materials': {str(k + 1): v for k, v in self.materials.items()},
             'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
-            'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait,
+            'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
