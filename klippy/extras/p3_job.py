@@ -67,8 +67,11 @@ class P3Job:
         self.max_fill = config.getfloat('max_fill', 400., above=0.)
         self.buffer_capacity = config.getfloat('buffer_capacity', 250., above=0.)
         # plan end (complete plan, no joint left): the buffer holds only what the rest of the print needs plus
-        # this, so the end retraction (out of the extruder, back into the buffer) does not overfill it
+        # this (less left over when the P3 cuts off)
         self.end_reserve = config.getfloat('end_reserve', 40., minval=0.)
+        # while loading (gripped) the buffer is kept load_reserve below buffer_max, both ways (the P3 takes
+        # back what the extruder's back buttons push into it)
+        self.load_reserve = config.getfloat('load_reserve', 30., minval=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
@@ -111,7 +114,7 @@ class P3Job:
         self.timer = self.reactor.register_timer(self._monitor)
         gcode = self.printer.lookup_object('gcode')
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
-                    'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
+                    'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
@@ -297,6 +300,14 @@ class P3Job:
                 return True
             return False
         return cond, seen
+    def _drain(self, excess):
+        # loading: the extruder pushed filament back into the buffer: the drive takes it back (the tip is held
+        # by the printer: the loop shortens)
+        self._set('drain', 'extruder went back: the P3 takes %.0f mm back' % (excess,))
+        self._check_stop()
+        self.inp.busy = self.cur + 1
+        self.sp._sync(-excess, self.refill_speed)
+        self.inp._settle()
     def _feed(self, dist, speed, cond=None):
         # both drives (the input at the blade and the string), tracked; returns (moved, at)
         self._check_stop()
@@ -708,6 +719,23 @@ class P3Job:
                 self.inp.busy = 0
                 self._sleep(0.2)
                 continue
+            level = self._level()
+            if self.state == 'loading':
+                # gripped: the buffer load_reserve below full, in both directions (the extruder may go back)
+                target = self._buf_max() - self.load_reserve
+                if level is not None and level > target + 10.:
+                    self._drain(level - target)
+                elif level is not None and level < target - 10.:
+                    lim = target - level if R is None else min(target - level, R)
+                    self._set('refill', 'buffer %.0f mm below the loading level' % (target - level,))
+                    self._feed(lim, self.refill_speed)
+                elif R is not None and level is not None and R <= max(0., target - level) + 0.5:
+                    self._feed(R, self.refill_speed)
+                else:
+                    self.inp.busy = 0
+                    self._set('loading', 'waiting for the printer to load')
+                    self._sleep(0.2)
+                continue
             # running: buffer calibration on buffer_min when due and no splice comes soon
             if self._cal_due():
                 why = self._cal_blocked()
@@ -1087,6 +1115,42 @@ class P3Job:
         self.inp.lock = "the job is unloading"
         self._start_task(lambda: self._unload(force))
         gcmd.respond_info("JOB: unloading")
+    cmd_JOB_CUTOFF_help = "End of the print without retraction: cut the string at the P3, push the cut" \
+                          " piece's tail to the outgoing gear, park the input; the rest stays in the printer and" \
+                          " is pulled out there: JOB_CUTOFF [FORCE=0]"
+    def cmd_JOB_CUTOFF(self, gcmd):
+        if self.task_running or self.state not in ('ended', 'aborted', 'error'):
+            raise gcmd.error("JOB_CUTOFF: job %s%s" % (self.state, ' (busy)' if self.task_running else ''))
+        if self.cur is None:
+            raise gcmd.error("JOB_CUTOFF: nothing loaded by this job")
+        if self.state != 'ended' and not gcmd.get_int('FORCE', 0, minval=0, maxval=1):
+            raise gcmd.error("JOB_CUTOFF: the job ended with '%s' (%s): check the path, then FORCE=1"
+                             % (self.state, self.error))
+        self.error = ''
+        self.inp.lock = "the job is cutting off"
+        self._start_task(self._cutoff)
+        gcmd.respond_info("JOB: cutting off")
+    def _cutoff(self):
+        inp, sp = self.inp, self.sp
+        self.state = 'unloading'
+        a = self.cur
+        inp.busy = a + 1
+        inp._select(a)
+        self._motors(True)
+        tail, trig = sp._cut(a)
+        self._set('push', 'cut piece to the outgoing gear')
+        sp._out(sp.outgoing_gear + sp.grip - tail, sp.out_speed)
+        if self.usage is not None:
+            self.usage.add_length(-sp.grip)
+        inp._settle()
+        if self._pressed(inp.btn_home2):
+            self._fail("home_2 still sees filament after pushing the cut piece out")
+        sp._park_input(a, trig)
+        sp.head, sp.joints = 0., []
+        self.segments, self.plan_complete = [], False
+        self.state = 'idle'
+        self._set('idle', 'cut off: pull the rest out at the printer')
+        self._motors(False)
     cmd_JOB_ABORT_help = "Stop the job now (heater off, drives stop); the string stays in the path"
     def cmd_JOB_ABORT(self, gcmd):
         if self.state in ('idle',):
