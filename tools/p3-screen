@@ -154,6 +154,8 @@ MM_OFF = (24, 254, 240, 312)
 # WiFi page and on-screen keyboard (NetworkManager via nmcli; the polkit rule 50-p3-screen-networkmanager.rules
 # lets user pi do this without a login session)
 JOB_PLOT = (430, 92, W - 24, 292)          # job page: printer / buffer calibration plot
+PLOT_LO, PLOT_HI = 75., 125.                # filament ratio plot: 100 % +- 25 %
+PLOT_WINDOW = 100.                         # mm of printer filament per ratio point
 JOB_STOP = ST_STOP                         # = [p3_job] touch_stop_box: Klipper stops the job on a press here
 JOB_LEFT = (24, 300, 380, 376)             # after the job: Cut off / Cut off anyway
 JOB_RIGHT = (400, 300, W - 24, 376)        # after an abort / error: Reset (path cleared by hand)
@@ -2266,52 +2268,58 @@ class Screen:
         elif st in ('aborted', 'error') and inside(JOB_RIGHT, x, y):
             self.run('JOB_RESET', 'reset')
     def job_plot(self, d, j):
-        # x: printer filament (E). Deviation from 1:1 in mm, each track from its first point: encoder
-        # (continuous line), buffer references (buffer_min or buffer_max, dots, hollow = not used) and the fit
-        # through them (line)
+        # filament ratio over the printer's filament (E): string mm per printer mm in %, 75 ... 125 %.
+        # expected: the scale in use (calibrated / fitted, 100 % without one); actual: the P3 encoder (behind the
+        # buffer, refills do not show) against E over a sliding PLOT_WINDOW mm of E
         x0, y0, x1, y1 = JOB_PLOT
         d.rectangle(JOB_PLOT, outline=(70, 70, 80))
         enc = j.get('enc_track') or []
-        ev = [e for e in (j.get('ref_events') or j.get('max_events') or []) if e[0] is not None]
-        used = [e for e in ev if e[2]]
-        if len(enc) < 2 and not ev:
-            d.text((x0 + 6, y0 + 3), 'string - printer (mm)', font=self.f_small, fill=DIM)
-            d.text((x0 + 6, (y0 + y1) / 2 - 10), 'calibration after the first', font=self.f_small, fill=DIM)
-            d.text((x0 + 6, (y0 + y1) / 2 + 14), 'buffer references', font=self.f_small, fill=DIM)
+        exp = 100. * float(j.get('scale') or 1.)
+        # steps between track points; one far off the expected ratio (an encoder re-zero after a splice, a
+        # retraction across a sample) is left out of the windows
+        steps = []
+        for a, b in zip(enc, enc[1:]):
+            de, dn = b[0] - a[0], b[1] - a[1]
+            if de > 0.5:
+                steps.append((b[0], de, dn, abs(100. * dn / de - exp) > 15.))
+        act = []
+        for i in range(len(steps)):
+            de = dn = 0.
+            k = i
+            while k >= 0 and de < PLOT_WINDOW:
+                if not steps[k][3]:
+                    de += steps[k][1]
+                    dn += steps[k][2]
+                k -= 1
+            if de >= PLOT_WINDOW:
+                act.append((steps[i][0], 100. * dn / de))
+        d.text((x0 + 6, y0 + 3), 'filament %  string / printer', font=self.f_small, fill=DIM)
+        if len(enc) < 2:
+            d.text((x0 + 6, (y0 + y1) / 2 - 10), 'from the first %.0f mm' % (PLOT_WINDOW,), font=self.f_small, fill=DIM)
+            d.text((x0 + 6, (y0 + y1) / 2 + 14), 'of the print', font=self.f_small, fill=DIM)
             return
-        e0 = min([p[0] for p in enc] + [p[0] for p in ev])
-        e1 = max([p[0] for p in enc] + [p[0] for p in ev] + [e0 + 1.])
-        pe = [(p[0], (p[1] - enc[0][1]) - (p[0] - enc[0][0])) for p in enc] if enc else []
-        ref = used[0] if used else (ev[0] if ev else None)
-        pm = [(p[0], (p[1] - ref[1]) - (p[0] - ref[0]), p[2]) for p in ev] if ref else []
-        fit = j.get('fit')
-        pf = []
-        if fit and ref:
-            for e in (e0, e1):
-                pf.append((e, (fit['a'] * e + fit['b'] - ref[1]) - (e - ref[0])))
-        ys = [p[1] for p in pe] + [p[1] for p in pm] + [p[1] for p in pf] + [0.]
-        span = max(2., max(abs(v) for v in ys) * 1.15)
+        e0 = enc[0][0]
+        e1 = max(enc[-1][0], e0 + 1.)
+        top, bot = y0 + 40, y1 - 36
         def X(e):
-            return x0 + 8 + (e - e0) / (e1 - e0) * (x1 - x0 - 16)
+            return x0 + 40 + (e - e0) / (e1 - e0) * (x1 - x0 - 48)
         def Y(v):
-            return (y0 + y1) / 2 - v / span * ((y1 - y0) / 2 - 22)
-        d.line((x0 + 2, Y(0.), x1 - 2, Y(0.)), fill=(60, 60, 70))
-        if len(pe) >= 2:
-            d.line([(X(e), Y(v)) for e, v in pe], fill=(120, 170, 255), width=2)
-        if len(pf) == 2:
-            d.line([(X(e), Y(v)) for e, v in pf], fill=(250, 200, 50), width=2)
-        for e, v, u in pm:
-            r = 4
-            if u:
-                d.ellipse((X(e) - r, Y(v) - r, X(e) + r, Y(v) + r), fill=(250, 200, 50))
-            else:
-                d.ellipse((X(e) - r, Y(v) - r, X(e) + r, Y(v) + r), outline=(240, 110, 110), width=2)
-        d.text((x0 + 6, y0 + 3), 'string - printer, +-%.0f mm' % (span,), font=self.f_small, fill=DIM)
-        d.line((x0 + 8, y1 - 12, x0 + 30, y1 - 12), fill=(120, 170, 255), width=2)
-        d.text((x0 + 34, y1 - 24), 'encoder', font=self.f_small, fill=(120, 170, 255))
-        d.ellipse((x0 + 140, y1 - 16, x0 + 148, y1 - 8), fill=(250, 200, 50))
-        sensor = (j.get('calibration') or {}).get('sensor', 'max')
-        d.text((x0 + 154, y1 - 24), 'buffer ' + sensor, font=self.f_small, fill=(250, 200, 50))
+            v = min(PLOT_HI, max(PLOT_LO, v))
+            return bot - (v - PLOT_LO) / (PLOT_HI - PLOT_LO) * (bot - top)
+        for v in (PLOT_LO, 100., PLOT_HI):
+            d.line((x0 + 38, Y(v), x1 - 6, Y(v)), fill=(60, 60, 70) if v != 100. else (90, 90, 100))
+            d.text((x0 + 4, Y(v) - 9), '%.0f' % (v,), font=self.f_small, fill=DIM)
+        d.line((X(e0), Y(exp), X(e1), Y(exp)), fill=(250, 200, 50), width=2)
+        if len(act) >= 2:
+            d.line([(X(e), Y(v)) for e, v in act], fill=(120, 170, 255), width=2)
+        elif act:
+            e, v = act[0]
+            d.ellipse((X(e) - 3, Y(v) - 3, X(e) + 3, Y(v) + 3), fill=(120, 170, 255))
+        d.line((x0 + 6, y1 - 12, x0 + 24, y1 - 12), fill=(250, 200, 50), width=2)
+        d.text((x0 + 28, y1 - 24), 'expected %.1f' % (exp,), font=self.f_small, fill=(250, 200, 50))
+        d.line((x0 + 182, y1 - 12, x0 + 200, y1 - 12), fill=(120, 170, 255), width=2)
+        d.text((x0 + 204, y1 - 24), ('actual %.1f' % (act[-1][1],)) if act else 'actual -', font=self.f_small,
+               fill=(120, 170, 255))
     def draw_job(self, d):
         j = self.job()
         st = j.get('state', '')
