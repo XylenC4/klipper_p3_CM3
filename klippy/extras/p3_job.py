@@ -92,6 +92,9 @@ class P3Job:
         self.fit_min_events = config.getint('fit_min_events', 3, minval=2)
         self.fit_window = config.getint('fit_window', 20, minval=3)
         self.fit_min_span = config.getfloat('fit_min_span', 150., above=0.)
+        # two references already give the scale when they are this far apart (+-0.5 mm each over 500 mm:
+        # +-0.15 %); with short segments a third one can take half the print (calibrations wait for a gap)
+        self.fit_two_span = config.getfloat('fit_two_span', 500., above=0.)
         self.outlier = config.getfloat('outlier', 5., above=0.)
         self.cal_sensor = config.getchoice('calibration_sensor', {'min': 'min', 'max': 'max'}, 'min')
         self.cal_interval = config.getfloat('calibration_interval', 300., above=0.)
@@ -530,7 +533,9 @@ class P3Job:
         self._fit()
     def _fit(self):
         pts = [(x['e'], x['f']) for x in self.events if x['used']][-self.fit_window:]
-        if len(pts) < self.fit_min_events or pts[-1][0] - pts[0][0] < self.fit_min_span:
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < self.fit_min_span:
+            return
+        if len(pts) < self.fit_min_events and pts[-1][0] - pts[0][0] < self.fit_two_span:
             return
         n = len(pts)
         me = sum(p[0] for p in pts) / n
@@ -1209,7 +1214,7 @@ class P3Job:
         self.paused = False
         self.state = 'ending'
         # the fitted scale is the start value of the next job (joints made before loading use it)
-        if self.fit is not None and 'scale' not in self.warnings and self.fit['n'] >= self.fit_min_events:
+        if self.fit is not None and 'scale' not in self.warnings:
             self.scale_default = round(self.scale, 5)
             self.scale_sigma_default = min(self.scale_sigma_default, 0.002)
             cf = self.printer.lookup_object('configfile')
