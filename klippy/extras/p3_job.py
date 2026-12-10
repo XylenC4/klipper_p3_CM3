@@ -807,6 +807,8 @@ class P3Job:
                     lim = target - level
                     if R is not None and R <= lim:
                         lim = cut_room
+                    if R is not None:
+                        lim = min(lim, max(0., R - 1.))    # never up to the cut: that needs room first
                     self._set('refill', 'buffer %.0f mm below the loading level' % (target - level,))
                     self._feed(lim, self.refill_speed)
                 else:
@@ -868,14 +870,17 @@ class P3Job:
                 if R is not None:
                     lim = min(lim, max(0., R - 1.))        # never up to the cut: that waits for room first
                 # fast up to `approach` below the fill level (estimate), the rest slowly
-                # (calibration_sensor max: every refill ends at the sensor, all of it slowly)
-                fast = 0. if self.cal_sensor == 'max' else max(0., min(lim, room - self.approach))
+                fast = max(0., min(lim, room - self.approach))
                 moved, at = self._feed(fast, self.refill_speed, cond) if fast > 0.5 else (0., None)
                 if at is None and lim - moved > 0.05:
                     # (the buffer fills at approach_speed: the printer's own rate on top)
                     # (buffer_max mode ends every refill at the sensor: half of it, retractions push in on top)
-                    ap = self.approach_speed * (0.5 if self.cal_sensor == 'max' else 1.)
-                    slow = min(self.refill_speed, ap + max(0., self.rate))
+                    # (the printer's rate only in buffer_min mode, where the sensor is just a stop: in buffer_max
+                    # mode every refill ends at the sensor and the rate may drop meanwhile)
+                    if self.cal_sensor == 'max':
+                        slow = self.approach_speed
+                    else:
+                        slow = min(self.refill_speed, self.approach_speed + max(0., self.rate))
                     m2, a2 = self._feed(lim - moved, slow, cond)
                     if a2 is not None:
                         at = moved + a2
