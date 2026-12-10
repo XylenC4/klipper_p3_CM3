@@ -244,11 +244,17 @@ class P3Job:
     def _target_c(self, J):
         return self.n0 + self.scale * J
     def _next_joint(self):
+        # target from the absolute plan position: a scale change moves it by the whole error so far (no material
+        # added, the not yet cut segment gets longer/shorter). Never closer than min_segment to the last joint (a
+        # big drop could put the target behind the blade): that joint comes late, the next ones take the rest
+        # (each again at least min_segment) until the joints are back on their targets
         t = self._joint_targets()
         if self.joints_made < len(t):
             J, nxt = t[self.joints_made]
-            return self._target_c(J), nxt, J
-        return None
+            c = self._target_c(J)
+            if self.joint_c and self.joints_made > 0:
+                c = max(c, self.joint_c[-1] + self.min_segment)
+            return c, nxt, J
     def _parse_segments(self, text, n_inputs):
         segs = []
         for part in text.split(','):
@@ -950,7 +956,14 @@ class P3Job:
         if self.usage is not None:
             self.usage.add_splice()
             self.usage.end_of_procedure()
-        logging.info("p3_job: joint %d at c %.2f (target %.2f, J %.1f), %.1f s", k, c, c_target, J, took)
+        raw = self._target_c(J)
+        if c_target > raw + 0.5:
+            self.warnings['catch_up'] = ("joint %d %.0f mm late (min_segment %.0f): the next joints take the rest"
+                                         % (k, c_target - raw, self.min_segment))
+        else:
+            self.warnings.pop('catch_up', None)
+        logging.info("p3_job: joint %d at c %.2f (target %.2f, plan %.2f, J %.1f), %.1f s", k, c, c_target, raw, J,
+                     took)
     def _unload(self, force):
         inp, sp = self.inp, self.sp
         self.state = 'unloading'
