@@ -56,8 +56,8 @@ class P3Job:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.name = config.get_name()
-        self.scale_default = config.getfloat('scale', 1.0, minval=0.9, maxval=1.1)
-        self.max_scale_dev = config.getfloat('max_scale_deviation', 0.05, above=0., maxval=0.1)
+        self.scale_default = config.getfloat('scale', 1.0, minval=0.7, maxval=1.3)
+        self.max_scale_dev = config.getfloat('max_scale_deviation', 0.2, above=0., maxval=0.3)
         # how sure the start scale is (a fitted one from an earlier job: ~0.002) and how exact one buffer
         # reference is (mm): the fit pulls towards the start scale until the references span enough E
         self.scale_sigma_default = config.getfloat('scale_sigma', 0.02, above=0.)
