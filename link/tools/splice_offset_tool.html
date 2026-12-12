@@ -122,7 +122,8 @@ SET_SKEW CLEAR=1</textarea>
   </section>
   <section><h2>Mark the printed result</h2>
     <p style="margin:0 0 8px;color:var(--dim)">With the same settings as the printed file: pick a mark, then click the
-    line in the preview where you saw it. One pair of marks on any row is enough. The arrows move the selected mark
+    line in the preview where you saw it. One pair of marks is enough; the two may sit on different rows (each is
+    measured from the colour change of its own row). The arrows move the selected mark
     by 0.1 mm of filament (also the arrow keys).</p>
     <div class="btns" id="modes">
       <button id="mFirst" class="sec">New colour first seen</button>
@@ -401,30 +402,42 @@ function nearestE(mx, my) {
   }
   return best ? best.e : null;
 }
+function changeOf(e) {
+  // the colour change a mark belongs to: the nearest one along the filament
+  return last.changes.reduce((a, b) => Math.abs(b.e - e) < Math.abs(a.e - e) ? b : a);
+}
+function blendRanges() {
+  // the blend [first, last] relative to each marked change (the marks may sit on different rows)
+  const f = marks.first, l = marks.last;
+  if (!f || !l) return [];
+  const cf = changeOf(f.e), cl = changeOf(l.e);
+  const dF = f.e - cf.e, dL = l.e - cl.e;
+  if (dL <= dF) return [];
+  const cs = cf === cl ? [cf] : [cf, cl];
+  return cs.map(c => [c.e + dF, c.e + dL]);
+}
 function result() {
   const out = document.getElementById('result');
   const f = marks.first, l = marks.last, r = last;
   if (!f && !l) { out.innerHTML = '<div style="color:var(--dim)">No marks yet.</div>'; return; }
-  const ref = (f || l).e;
-  const c = r.changes.reduce((a, b) => Math.abs(b.e - ref) < Math.abs(a.e - ref) ? b : a);
   const cur = parseFloat(document.getElementById('curOff').value) || 0;
   const fmt = v => (v > 0 ? '+' : '') + v.toFixed(1);
-  const lines = [`Colour change ${c.row + 1} (row ${c.row + 1}, T${c.from} → T${c.to}, trial offset ${fmt(c.v)}).`];
+  const desc = c => `row ${c.row + 1}, T${c.from} → T${c.to}, trial offset ${fmt(c.v)}`;
+  const lines = [];
+  let dF = null, dL = null;
   if (f) {
-    const d = f.e - c.e;
-    lines.push(`New colour first seen <b>${fmt(d)} mm</b> of filament ${d >= 0 ? 'after' : 'before'} the planned change.`);
-    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - d)}</b></span> (current ${fmt(cur)} − ${fmt(d)}): the new colour then starts where the file changes the tool.`);
+    const c = changeOf(f.e); dF = f.e - c.e;
+    lines.push(`New colour first seen <b>${fmt(dF)} mm</b> of filament ${dF >= 0 ? 'after' : 'before'} the planned change (${desc(c)}).`);
+    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - dF)}</b></span> (current ${fmt(cur)} − ${fmt(dF)}): the new colour then starts where the file changes the tool.`);
   }
   if (l) {
-    const d = l.e - c.e;
-    lines.push(`Old colour last seen ${fmt(d)} mm after the planned change.`);
+    const c = changeOf(l.e); dL = l.e - c.e;
+    lines.push(`Old colour last seen ${fmt(dL)} mm ${dL >= 0 ? 'after' : 'before'} the planned change (${desc(c)}).`);
   }
   if (f && l) {
-    const blend = l.e - f.e;
-    if (blend < 0) lines.push('<span class="warn">⚠ the last-seen mark lies before the first-seen mark: swap them?</span>');
+    const blend = dL - dF;
+    if (blend < 0) lines.push('<span class="warn">⚠ the old colour is last seen before the new one first appears: swap the marks?</span>');
     else lines.push(`Blend (both colours): ${blend.toFixed(1)} mm of filament = ${(blend * r.A_fil).toFixed(0)} mm³: the purge on the wipe tower needs at least this (PrusaSlicer purging volume).`);
-    if (Math.abs(l.e - c.e) > Math.abs(l.e - r.changes.reduce((a, b) => Math.abs(b.e - l.e) < Math.abs(a.e - l.e) ? b : a).e) + 1e-6)
-      lines.push('<span class="warn">⚠ the two marks are nearer to different colour changes: put both on the same row</span>');
   }
   out.innerHTML = lines.map(t => `<div>${t}</div>`).join('');
 }
@@ -464,11 +477,11 @@ function draw(s, r) {
     g.beginPath(); g.moveTo(X(p.x0), Y(p.y0)); g.lineTo(X(p.x1), Y(p.y1)); g.stroke();
   }
   // the marked blend: the part of the path between the two marks, hatched
-  if (marks.first && marks.last && marks.last.e > marks.first.e) {
+  for (const [ra, rz] of blendRanges()) {
     g.strokeStyle = dark ? 'rgba(255,255,255,.75)' : 'rgba(0,0,0,.55)';
     g.setLineDash([4, 3]);
     for (const p of r.paths) {
-      const a = Math.max(p.e0, marks.first.e), z = Math.min(p.e1, marks.last.e);
+      const a = Math.max(p.e0, ra), z = Math.min(p.e1, rz);
       if (z <= a || p.e1 <= p.e0) continue;
       const pa = pointAt(a), pz = pointAt(z);
       if (!pa || !pz || pa.p !== p) continue;
