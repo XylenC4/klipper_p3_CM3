@@ -231,10 +231,11 @@ class P3Splice:
         # the input's new tip is at blade - kerf/2: its home_1 trigger is that far ahead in its frame
         trig = ms.commanded_pos - (blade - self.kerf / 2.)
         return blade + self.kerf / 2., trig
-    def _park_input(self, i, trig):
-        # (the cut piece has left home_1 by now, so home_1 is a check for the input's own tip)
+    def _park_input(self, i, trig, check=True):
+        # (the cut piece has left home_1 by now, so home_1 is a check for the input's own tip; check=False: the
+        # piece still covers home_1, the input goes back by the cut position alone)
         self._set('park', 'input %d' % (i + 1,))
-        self.inp._park(i, trig)
+        self.inp._park(i, trig, check)
     def _align(self, tail):
         # outgoing only: the cut piece's tail into the splice core; the input's tip stays behind
         # home_1 (blade - kerf/2), so home_1 must be free afterwards
@@ -429,6 +430,8 @@ class P3Splice:
             raise gcmd.error("SPLICE_TUNE: A and B must be different inputs")
         if self.session is not None:
             raise gcmd.error("SPLICE_TUNE: a splice tuning waits: SPLICE_TUNE_AGAIN, _FINISH or _ABORT")
+        if inp.lock:
+            raise gcmd.error("SPLICE_TUNE: " + inp.lock)
         p = self._params(gcmd)
         blade = self._geometry('cutter_blade', -20.6)
         min_len = self.outgoing_gear + self.grip - blade

@@ -512,10 +512,12 @@ class P3Inputs:
             raise
         except self.printer.command_error:
             self._fail(i, "home_1 not found again on the way back")
-    def _park(self, i, trig):
+    def _park(self, i, trig, check=True):
+        # check=False: home_1 is still covered by something else (a cut piece in front of it): the position
+        # comes from the cut alone
         self._move(i, trig - self._park_len(i) - self.mstepper.commanded_pos, self.feed_speed)
         self._settle()
-        if self._home_triggered():
+        if check and self._home_triggered():
             self._fail(i, "home_1 still triggered after parking")
         self.inputs[i]['homed'] = True
         self.inputs[i]['error'] = ''

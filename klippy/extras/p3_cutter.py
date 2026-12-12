@@ -136,6 +136,11 @@ class P3Cutter:
         return self._run(-1, power, until, MAX_MOVE_MS, what + ' back', t_on=t_on)
     def _state(self):
         return 'PRESSED (in the home window)' if self._in_window() else 'RELEASED'
+    def _job_check(self, what):
+        # a print job (p3_job) holds the path: the test commands are refused meanwhile
+        inp = self.printer.lookup_object('p3_inputs', None)
+        if inp is not None and inp.lock:
+            raise self.printer.command_error("%s: %s" % (what, inp.lock))
     def check_path(self, what):
         # refuse anything that would move the blade through filament
         full = [n for n, b in self.path_btns if b.get_status()['state'] == 'PRESSED']
@@ -154,9 +159,11 @@ class P3Cutter:
             raise
         finally:
             self._all_off()
-    def home(self, power=None, what='CUTTER_HOME'):
-        # forward until the window, back until it releases (continuous); returns (fwd, back) ms
-        self.check_path(what)
+    def home(self, power=None, what='CUTTER_HOME', force=False):
+        # forward until the window, back until it releases (continuous); returns (fwd, back) ms. force: with
+        # filament in the path (it is cut right after anyway)
+        if not force:
+            self.check_path(what)
         power = self.power if power is None else power
         self.homed = False
         self.last = 'homing ...'
@@ -198,6 +205,7 @@ class P3Cutter:
     cmd_CUTTER_PULSE_help = "One short cutter motor pulse: CUTTER_PULSE DIR=FWD|BACK" \
                             " [POWER=0.5] [TIME=80] (ms, max 300)"
     def cmd_CUTTER_PULSE(self, gcmd):
+        self._job_check('CUTTER_PULSE')
         d = gcmd.get('DIR').upper()
         if d not in ('FWD', 'BACK'):
             raise gcmd.error("DIR must be FWD or BACK")
@@ -213,6 +221,7 @@ class P3Cutter:
     cmd_CUTTER_HOME_help = "Home the cutter (continuous): forward until cutter_home triggers, back until" \
                            " it releases; refused with filament at home_1/home_2 [POWER=0.6]"
     def cmd_CUTTER_HOME(self, gcmd):
+        self._job_check('CUTTER_HOME')
         power = gcmd.get_float('POWER', self.power, above=0., maxval=1.)
         fwd, back = self.home(power)
         gcmd.respond_info("CUTTER_HOME: window reached after %.0f ms forward, left after %.0f ms back;"
@@ -220,6 +229,7 @@ class P3Cutter:
     cmd_CUTTER_CUT_help = "One cut (needs CUTTER_HOME): forward through the home window (the cut), reversed" \
                           " at its end without a stop, back into the home range [POWER=0.6]"
     def cmd_CUTTER_CUT(self, gcmd):
+        self._job_check('CUTTER_CUT')
         if not self.homed:
             raise gcmd.error("CUTTER_CUT: home the cutter first (CUTTER_HOME)")
         power = gcmd.get_float('POWER', self.power, above=0., maxval=1.)
@@ -228,6 +238,7 @@ class P3Cutter:
     cmd_CUTTER_MEASURE_help = "One continuous turn from home (no filament at the blade): times of the" \
                               " window edges [POWER=0.6]"
     def cmd_CUTTER_MEASURE(self, gcmd):
+        self._job_check('CUTTER_MEASURE')
         self.check_path('CUTTER_MEASURE')
         power = gcmd.get_float('POWER', self.power, above=0., maxval=1.)
         if not self.homed:

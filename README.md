@@ -7,6 +7,8 @@ Moonraker and a touch screen program.
 This repository holds the **host side**: Klipper modules, the screen program, the CM3 setup and an
 example configuration. The **MCU firmware** is mainline Klipper plus a small board overlay, kept as a
 branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/XylenC4/klipper/tree/p3-mcu).
+The **printer side**, the link that drives the P3 from the printer's Klipper/Moonraker (splice plan from the
+G-code, loading, sync while printing), is in [`link/`](link/README.md) and is installed on the printer host.
 
 > Work in progress. Use at your own risk: this drives a heater, a cutter and motors. Not affiliated with or
 > endorsed by the maker of the device.
@@ -35,6 +37,7 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | Path | Content |
 |---|---|
 | `klippy/extras/p3_inputs.py` | filament inputs: presence, homing, parking, unloading, park-length measurement, path calibration (`PATH_CALIBRATE`), continuous drive moves |
+| `klippy/extras/p3_job.py` | print jobs driven by the printer ([`link/`](link/README.md)): splice plan, preparation, loading, buffer refill, scale fit on buffer_min references (taken only when no splice is near; the printer host answers each with its exact E, `JOB_REF`; buffer_max optional), plan end without overfilling the buffer, splices per material pair, unload; status object `p3_job` |
 | `klippy/extras/p3_splice.py` | splice tuning wizard (`SPLICE_TUNE`, `_AGAIN`, `_FINISH`, `_FEED`, `_CUT`, `_ABORT`) |
 | `klippy/extras/p3_cutter.py` | cutter: homing, cut through the 90° home window, test commands (continuous motor runs) |
 | `klippy/extras/p3_cam.py` | selector cam homing and drive selection |
@@ -45,7 +48,8 @@ branch of a Klipper fork: [XylenC4/klipper, branch `p3-mcu`](https://github.com/
 | `tools/install.sh` | CM3 setup (UART, display, board pins, tools, screen, host module links) |
 | `tools/p3-klipper-fw` | build / flash the MCU firmware matching the host Klipper; link the host modules |
 | `tools/p3-mcu` | flash / reset the MCU from the CM3 (ROM bootloader, safe entry, image check), back up and restore the original firmware |
-| `tools/p3-screen` | screen program (framebuffer + touch): inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
+| `link/` | printer side: Moonraker component `p3_link`, Klipper macros, G-code planner, tests, simulation ([link/README.md](link/README.md)) |
+| `tools/p3-screen` | screen program (framebuffer + touch): print job page (progress, buffer, margin, calibration plot: encoder track and buffer references with their fit, STOP, unload / reset), inputs, menu, touch calibration, path calibration, manual move, cutter test, splice tuning, usage, WiFi |
 
 ## Installation (on the CM3)
 
@@ -112,6 +116,18 @@ updates of the tools or the screen program run `sudo tools/install.sh` again.
 - Cutter: homing and cutting are refused while `home_1` / `home_2` see filament; every motion has a time limit.
 - Splice tuning and path calibration need the PTFE tube plugged into the outlet with its other end free
   (not in an extruder). STOP on the screen (or any press in the input bar) stops a running stage.
+
+## Ideas for later
+
+- **Job graph in Mainsail.** Mainsail has no custom panels, but a webcam entry can be a still image
+  that is reloaded about once a second. `p3-screen` would serve a larger copy (about 640×300) of the job
+  page's graph (P3 position / printer link in %, with the pings as dots) from a small HTTP port on the
+  P3. The image would only be drawn while someone is looking at it. Mainsail would show it through a
+  webcam entry made with Moonraker's `/server/webcams/post`: service "Adaptive MJPEG-Streamer", snapshot
+  URL `http://p3.local:<port>/plot.png`, about 1 fps.
+  Limits: it is a picture (no hover or zoom), and the panel is titled "Webcam" (only the entry can be
+  renamed). Not chosen: a fake temperature sensor in Mainsail's temperature chart. It would be
+  interactive, but it cannot show the pings and puts a % value into a °C chart.
 
 ## License
 
