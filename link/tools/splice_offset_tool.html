@@ -120,12 +120,28 @@ SET_SKEW CLEAR=1</textarea>
     </div>
     <div id="msgs" class="msgs" style="margin-top:8px"></div>
   </section>
-  <canvas id="cv" width="1200" height="1000"></canvas>
+  <section><h2>Mark the printed result</h2>
+    <p style="margin:0 0 8px;color:var(--dim)">With the same settings as the printed file: pick a mark, then click the
+    line in the preview where you saw it. One pair of marks on any row is enough. The arrows move the selected mark
+    by 0.1 mm of filament (also the arrow keys).</p>
+    <div class="btns" id="modes">
+      <button id="mFirst" class="sec">New colour first seen</button>
+      <button id="mLast" class="sec">Old colour last seen</button>
+      <button id="nudgeL" class="sec">◀ 0.1</button>
+      <button id="nudgeR" class="sec">0.1 ▶</button>
+      <button id="clearM" class="sec">Clear marks</button>
+    </div>
+    <div class="row" style="max-width:420px"><label>Current splice_offset (mm)</label><input id="curOff" type="number" step="0.1" value="0"></div>
+    <div id="result" class="msgs"></div>
+  </section>
+  <canvas id="cv" width="1200" height="760"></canvas>
   <section style="margin-top:12px"><h2>Rows</h2><div id="rows"></div></section>
   <section class="howto"><h2>Reading the result</h2>
     <ol>
       <li>Load colour A into the input of tool A, colour B into tool B; print the file like any other through the
       P3 link (it is checked and planned as usual).</li>
+      <li>Easiest: mark where the new colour first appeared and the old colour was last seen on one row (above the
+      preview); the page gives the new <code>splice_offset</code> and the blend length. Or read the scale:</li>
       <li>Every line changes colour once. Lines always run left to right; the scale under each line is in mm of
       filament, positive to the right of the zero mark.</li>
       <li>Find the row where the <b>new colour first appears exactly at the zero mark</b>. Its value <i>v</i> (left of
@@ -214,12 +230,12 @@ function generateTest(s) {
     const d = Math.hypot(nx - x, ny - y);
     const e = d * ePerMm(w);
     out.push(`G1 X${f(nx)} Y${f(ny)} E${e.toFixed(5)} ${F(s.speed)}`);
-    paths.push({ x0: x, y0: y, x1: nx, y1: ny, w, tool, kind });
+    paths.push({ x0: x, y0: y, x1: nx, y1: ny, w, tool, kind, e0: E, e1: E + e });
     E += e; x = nx; y = ny;
   }
   function change(to) {
     out.push(`T${to} ; colour change in the line`);
-    tE.push([E, to]); tool = to;
+    tE.push([E, to, tool]); tool = to;
   }
   // serpentine fill of a rectangle with strokes along Y, from xa towards xb; ends at the last stroke's end
   function pad(xa, xb, ya, yb, endTop, kind) {
@@ -328,12 +344,13 @@ function generateTest(s) {
   segs.push(E - prev);
   if (segs.length > 1 && segs[0] < s.firstSeg - 1) warns.push(`first segment ${segs[0].toFixed(0)} mm < ${s.firstSeg}`);
   segs.slice(1, -1).forEach((g, i) => { if (g < s.seg - 1) warns.push(`segment ${i + 2}: ${g.toFixed(0)} mm < ${s.seg}`); });
-  return { gcode: out.join('\n') + '\n', paths, warns, rows: rowInfo, segs, bounds, lineW, totalE: E, padWid };
+  const changes = tE.map(([e, to, from], i) => ({ e, to, from, row: i, v: rowInfo[i] ? rowInfo[i].v : 0 }));
+  return { gcode: out.join('\n') + '\n', paths, warns, rows: rowInfo, segs, bounds, lineW, totalE: E, padWid, changes, A_fil };
 }
 </script>
 
 <script>
-const IDS = ['bedX','bedY','nozzle','filD','em','speed','travel','retract','retractSpeed','zhop','bedT','hotT','toolA','toolB',
+const IDS = ['curOff','bedX','bedY','nozzle','filD','em','speed','travel','retract','retractSpeed','zhop','bedT','hotT','toolA','toolB',
   'colA','colB','firstSeg','seg','purge','vStart','vEnd','vStep','range','major','minor','ratio','layerH','padW','markW','rowD','gap',
   'startG','endG','fname'];
 const TEXT = new Set(['colA','colB','startG','endG','fname']);
@@ -353,6 +370,65 @@ function save() {
   try { const v = {}; IDS.forEach(id => v[id] = document.getElementById(id).value); localStorage.setItem(KEY, JSON.stringify(v)); } catch (e) {}
 }
 var last = null;
+var marks = { first: null, last: null };       // {e}: filament position along the printed path
+let mode = 'first';
+const MKEY = KEY + '-marks';
+try { const m = JSON.parse(localStorage.getItem(MKEY) || '{}'); marks.first = m.first || null; marks.last = m.last || null; } catch (e) {}
+function saveMarks() { try { localStorage.setItem(MKEY, JSON.stringify(marks)); } catch (e) {} }
+function setMode(m) {
+  mode = m;
+  document.getElementById('mFirst').className = m === 'first' ? '' : 'sec';
+  document.getElementById('mLast').className = m === 'last' ? '' : 'sec';
+}
+function pointAt(e) {
+  // the printed point at filament position e (an extrusion move covering it)
+  for (const p of last.paths) {
+    if (e >= p.e0 && e <= p.e1 && p.e1 > p.e0) {
+      const t = (e - p.e0) / (p.e1 - p.e0);
+      return { x: p.x0 + t * (p.x1 - p.x0), y: p.y0 + t * (p.y1 - p.y0), p };
+    }
+  }
+  return null;
+}
+function nearestE(mx, my) {
+  // the extrusion nearest to a bed point (test lines first, they are what is read), within 4 mm
+  let best = null;
+  for (const p of last.paths) {
+    const dx = p.x1 - p.x0, dy = p.y1 - p.y0, L2 = dx * dx + dy * dy;
+    const t = L2 > 0 ? Math.max(0, Math.min(1, ((mx - p.x0) * dx + (my - p.y0) * dy) / L2)) : 0;
+    const d = Math.hypot(mx - (p.x0 + t * dx), my - (p.y0 + t * dy)) - (p.kind === 'line' ? 1.5 : 0);
+    if (d < 4 && (!best || d < best.d)) best = { d, e: p.e0 + t * (p.e1 - p.e0) };
+  }
+  return best ? best.e : null;
+}
+function result() {
+  const out = document.getElementById('result');
+  const f = marks.first, l = marks.last, r = last;
+  if (!f && !l) { out.innerHTML = '<div style="color:var(--dim)">No marks yet.</div>'; return; }
+  const ref = (f || l).e;
+  const c = r.changes.reduce((a, b) => Math.abs(b.e - ref) < Math.abs(a.e - ref) ? b : a);
+  const cur = parseFloat(document.getElementById('curOff').value) || 0;
+  const fmt = v => (v > 0 ? '+' : '') + v.toFixed(1);
+  const lines = [`Colour change ${c.row + 1} (row ${c.row + 1}, T${c.from} → T${c.to}, trial offset ${fmt(c.v)}).`];
+  if (f) {
+    const d = f.e - c.e;
+    lines.push(`New colour first seen <b>${fmt(d)} mm</b> of filament ${d >= 0 ? 'after' : 'before'} the planned change.`);
+    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - d)}</b></span> (current ${fmt(cur)} − ${fmt(d)}): the new colour then starts where the file changes the tool.`);
+  }
+  if (l) {
+    const d = l.e - c.e;
+    lines.push(`Old colour last seen ${fmt(d)} mm after the planned change.`);
+  }
+  if (f && l) {
+    const blend = l.e - f.e;
+    if (blend < 0) lines.push('<span class="warn">⚠ the last-seen mark lies before the first-seen mark: swap them?</span>');
+    else lines.push(`Blend (both colours): ${blend.toFixed(1)} mm of filament = ${(blend * r.A_fil).toFixed(0)} mm³: the purge on the wipe tower needs at least this (PrusaSlicer purging volume).`);
+    if (Math.abs(l.e - c.e) > Math.abs(l.e - r.changes.reduce((a, b) => Math.abs(b.e - l.e) < Math.abs(a.e - l.e) ? b : a).e) + 1e-6)
+      lines.push('<span class="warn">⚠ the two marks are nearer to different colour changes: put both on the same row</span>');
+  }
+  out.innerHTML = lines.map(t => `<div>${t}</div>`).join('');
+}
+var view = null;                                 // canvas mapping of the last draw
 function update() {
   const s = settings();
   save();
@@ -365,28 +441,86 @@ function update() {
     r.rows.map((row, i) => `<tr><td>${i + 1}</td><td>${row.v > 0 ? '+' : ''}${row.v}</td><td>T${row.from} → T${row.to}</td><td>${r.segs[i].toFixed(0)}</td></tr>`).join('') +
     `<tr><td>end</td><td></td><td></td><td>${r.segs[r.segs.length - 1].toFixed(0)}</td></tr></table>`;
   draw(s, r);
+  result();
 }
 function draw(s, r) {
   const cv = document.getElementById('cv'), g = cv.getContext('2d');
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-  const W = cv.width, H = cv.height, pad = 30;
-  const sc = Math.min((W - 2 * pad) / s.bedX, (H - 2 * pad) / s.bedY);
-  const X = v => pad + v * sc, Y = v => H - pad - v * sc;
+  // zoomed to the test (front at the bottom), 5 mm around it
+  const W = cv.width, pad = 30, b = r.bounds, m = 5;
+  const bw = b.x1 - b.x0 + 2 * m, bh = b.y1 - b.y0 + 2 * m;
+  const sc = (W - 2 * pad) / bw;
+  cv.height = Math.round(bh * sc + 2 * pad);
+  const H = cv.height;
+  const X = v => pad + (v - b.x0 + m) * sc, Y = v => H - pad - (v - b.y0 + m) * sc;
+  view = { sc, pad, H, b, m };
   g.clearRect(0, 0, W, H);
   g.fillStyle = dark ? '#23282f' : '#eceff3';
-  g.fillRect(X(0), Y(s.bedY), s.bedX * sc, s.bedY * sc);
-  g.strokeStyle = dark ? '#3a414c' : '#c9cfd8'; g.lineWidth = 1;
-  g.strokeRect(X(0), Y(s.bedY), s.bedX * sc, s.bedY * sc);
-  g.lineCap = 'round';
+  g.fillRect(pad, pad, bw * sc, bh * sc);
+  g.lineCap = 'butt';
   for (const p of r.paths) {
     g.strokeStyle = p.tool === s.toolA ? s.colA : s.colB;
     g.lineWidth = Math.max(1, p.w * sc);
     g.beginPath(); g.moveTo(X(p.x0), Y(p.y0)); g.lineTo(X(p.x1), Y(p.y1)); g.stroke();
   }
+  // the marked blend: the part of the path between the two marks, hatched
+  if (marks.first && marks.last && marks.last.e > marks.first.e) {
+    g.strokeStyle = dark ? 'rgba(255,255,255,.75)' : 'rgba(0,0,0,.55)';
+    g.setLineDash([4, 3]);
+    for (const p of r.paths) {
+      const a = Math.max(p.e0, marks.first.e), z = Math.min(p.e1, marks.last.e);
+      if (z <= a || p.e1 <= p.e0) continue;
+      const pa = pointAt(a), pz = pointAt(z);
+      if (!pa || !pz || pa.p !== p) continue;
+      g.lineWidth = Math.max(1, p.w * sc * 0.5);
+      g.beginPath(); g.moveTo(X(pa.x), Y(pa.y)); g.lineTo(X(pz.x), Y(pz.y)); g.stroke();
+    }
+    g.setLineDash([]);
+  }
+  for (const [k, lab] of [['first', 'first'], ['last', 'last']]) {
+    const mk = marks[k];
+    const pt = mk && pointAt(mk.e);
+    if (!pt) continue;
+    g.fillStyle = dark ? '#fff' : '#111';
+    g.beginPath(); g.moveTo(X(pt.x), Y(pt.y) - 4); g.lineTo(X(pt.x) - 7, Y(pt.y) - 18); g.lineTo(X(pt.x) + 7, Y(pt.y) - 18); g.fill();
+    g.font = 'bold 13px system-ui'; g.textAlign = 'center';
+    g.fillText(lab, X(pt.x), Y(pt.y) - 22);
+    g.textAlign = 'start';
+  }
   g.fillStyle = dark ? '#9aa3b2' : '#5d6778'; g.font = '13px system-ui';
-  g.fillText(`bed ${s.bedX} × ${s.bedY} mm (front at the bottom); colours as planned, the real change shows the offset error`, pad, 20);
+  g.fillText('front at the bottom; colours as planned (the colour change at the planned point)', pad, 20);
 }
+document.getElementById('cv').addEventListener('click', ev => {
+  if (!view || !last) return;
+  const cv = ev.currentTarget, rc = cv.getBoundingClientRect();
+  const px = (ev.clientX - rc.left) * cv.width / rc.width, py = (ev.clientY - rc.top) * cv.height / rc.height;
+  const bx = (px - view.pad) / view.sc + view.b.x0 - view.m, by = (view.H - view.pad - py) / view.sc + view.b.y0 - view.m;
+  const e = nearestE(bx, by);
+  if (e === null) return;
+  marks[mode] = { e };
+  saveMarks();
+  if (mode === 'first' && !marks.last) setMode('last');
+  draw(settings(), last); result();
+});
+function nudge(d) {
+  const mk = marks[mode];
+  if (!mk) return;
+  const e = Math.max(0, Math.min(last.totalE, mk.e + d));
+  if (!pointAt(e)) return;
+  mk.e = e; saveMarks(); draw(settings(), last); result();
+}
+document.getElementById('mFirst').addEventListener('click', () => setMode('first'));
+document.getElementById('mLast').addEventListener('click', () => setMode('last'));
+document.getElementById('nudgeL').addEventListener('click', () => nudge(-0.1));
+document.getElementById('nudgeR').addEventListener('click', () => nudge(0.1));
+document.getElementById('clearM').addEventListener('click', () => { marks.first = marks.last = null; saveMarks(); setMode('first'); draw(settings(), last); result(); });
+document.addEventListener('keydown', ev => {
+  if (ev.target.closest && ev.target.closest('input, textarea')) return;
+  if (ev.key === 'ArrowLeft') { nudge(-0.1); ev.preventDefault(); }
+  if (ev.key === 'ArrowRight') { nudge(0.1); ev.preventDefault(); }
+});
 document.getElementById('form').addEventListener('input', update);
+document.getElementById('curOff').addEventListener('input', () => { save(); result(); });
 document.getElementById('dl').addEventListener('click', () => {
   update();
   const blob = new Blob([last.gcode], { type: 'text/plain' });
@@ -397,7 +531,7 @@ document.getElementById('dl').addEventListener('click', () => {
 document.getElementById('reset').addEventListener('click', () => {
   IDS.forEach(id => document.getElementById(id).value = defaults[id]); update();
 });
-load(); update();
+load(); setMode('first'); update();
 </script>
 </body>
 </html>
