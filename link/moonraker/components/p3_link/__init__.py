@@ -111,6 +111,9 @@ class P3Link:
                 logging.info('p3_link: print state %s -> %s', prev, ps['state'])
             if prev != 'cancelled' and ps['state'] == 'cancelled':
                 self.core.on_cancel()
+            if prev != 'complete' and ps['state'] == 'complete':
+                # the end G-code had no SPLICER_PRINT_END: end the P3 job now (nothing happens if it was ended)
+                self.core.on_print_end()
         if 'filename' in ps:
             self.pr['filename'] = ps['filename']
         if 'state' in ps and ps['state'] == 'printing' and prev not in ('printing', 'paused', None):

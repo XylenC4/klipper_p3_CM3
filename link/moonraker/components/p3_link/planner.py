@@ -255,7 +255,7 @@ def _purge_volume(cfg):
         return _num(cfg['multimaterial_purging']) * min(mult) / 100.
     return None
 
-def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retract=15.):
+def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retract=15., end_marker='SPLICER_PRINT_END'):
     """Prerequisites of a print file for the P3: (errors, warnings). Errors cancel the print.
     - a file with two or more tools (T<n>) needs SPLICER_PRINT_START, or it prints in one colour
     SPLICER_PRINT_START may stand anywhere in the start G-code: a nozzle that is not hot when the P3 is ready to load
@@ -265,6 +265,7 @@ def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retr
     Warning only: extrusion before SPLICER_PRINT_START (the P3 has not loaded yet: it extrudes nothing useful);
     no purge on the wipe tower (the colour change lands in the part)"""
     marker = up_marker = None
+    end_seen = False
     heat = heat_after = None
     extr = None
     tools = set()
@@ -287,6 +288,9 @@ def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retr
         if up.startswith(start_marker.upper()):
             if marker is None:
                 marker = k + 1
+            continue
+        if up.startswith(end_marker.upper()):
+            end_seen = True
             continue
         hot = None
         if cmd in ('M104', 'M109'):
@@ -368,6 +372,9 @@ def verify(lines, min_extrude=170., start_marker='SPLICER_PRINT_START', max_retr
     for key in ('retract_length_toolchange', 'retract_length'):
         if key in cfg and not bad and any(_num(x) > max_retract for x in cfg[key].split(',')):
             errs.append("%s = %s: at most %.0f mm with the P3" % (key, cfg[key].strip(), max_retract))
+    if len(tools) >= 2 and not end_seen:
+        warns.append("no %s in the end G-code: the P3 job ends only when the print completes (put it before the"
+                     " heaters go off)" % (end_marker,))
     purge = _purge_volume(cfg) if len(tools) >= 2 else None
     if purge is not None and purge <= 0.:
         warns.append("no purge on the wipe tower (%s): each colour change lands in the part; set the purging volume"

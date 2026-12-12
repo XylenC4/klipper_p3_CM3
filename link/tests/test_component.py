@@ -155,6 +155,16 @@ async def main():
     await server.rm['p3_print_start']()
     assert 'CANCEL_PRINT' in server.k.gcode and any('comes too early' in g for g in server.console), \
         (server.k.gcode, server.console)
+    # the print completes (end G-code without SPLICER_PRINT_END): the component ends the P3 job itself
+    ended = []
+    orig_end = comp.core.on_print_end
+    comp.core.on_print_end = lambda: ended.append(1)
+    comp.print_state = 'printing'
+    comp._status_update({'print_stats': {'state': 'complete'}})
+    comp._status_update({'print_stats': {'state': 'complete'}})
+    comp.core.on_print_end = orig_end
+    assert ended == [1], ended
+    print('  print complete -> on_print_end once')
     # no marker in a multi-colour file
     open(os.path.join(gdir, 'nomark.gcode'), 'w').write('\n'.join(['M109 S210', 'T0', 'G1 X1 E5', 'T1', 'G1 X2 E5']))
     server.k.gcode.clear(); server.console.clear()

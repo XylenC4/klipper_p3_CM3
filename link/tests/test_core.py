@@ -164,6 +164,25 @@ g.on_p3_status(dict(caps, state='idle'), 3.); g.tick(3.)
 assert g.state == 'done' and 'JOB_CUTOFF' not in ' '.join(g.out_p3), (g.state, g.out_p3)
 assert any('nothing to cut off' in m for m in g.msgs), g.msgs
 print('  Cancel while the P3 prepares, P3 idle (ended before loading / restarted) -> done, no cut-off')
+# a print that ended without SPLICER_PRINT_END (or a cancel the P3 finished by itself) leaves the link in a stale
+# state: with the P3 job idle the next print starts anyway; with a P3 job still there it is refused
+for stale in ('printing', 'cancelled', 'ending', 'unload_pending'):
+    g = gone_core(); g._start_printing(); g.state = stale
+    g.on_p3_status(dict(caps, state='idle'), 20.)
+    n0 = len([l for l in g.out_p3 if l.startswith('JOB_START')])
+    g.pr.update({'printing': True}); g.on_print_start(lines, 21.)
+    assert g.state != stale and len([l for l in g.out_p3 if l.startswith('JOB_START')]) == n0 + 1, (stale, g.state)
+    assert any('previous job is over (link state %s)' % stale in m for m in g.msgs), g.msgs
+g = gone_core(); g._start_printing(); g.state = 'cancelled'; g.on_p3_status(dict(caps, state='ended'), 20.)
+try:
+    g.on_print_start(lines, 21.); raise AssertionError('started with a P3 job still there')
+except RuntimeError as e:
+    assert 'busy (cancelled)' in str(e), e
+# the print completes without SPLICER_PRINT_END: the component calls on_print_end -> JOB_END
+g = gone_core(); g._start_printing(); g.on_print_end()
+assert g.state == 'ending' and 'JOB_END' in g.out_p3, (g.state, g.out_p3)
+n0 = len(g.out_p3); g.on_print_end(); assert len(g.out_p3) == n0          # a second end (macro + complete): nothing
+print('  stale link state with the P3 idle -> the next print starts; P3 job left -> refused; end once')
 # the cancel was not seen (print failed within one status update): after start_grace the same dialog
 g = gone_core()
 g.pr['printing'] = False; g.on_p3_status(dict(caps, state='preparing'), 10.); g.tick(10.)

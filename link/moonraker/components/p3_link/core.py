@@ -282,7 +282,13 @@ class Core:
         if self.gone and self.state in ('prepare', 'manual_load'):
             return self._resume_job(path, now)
         if self.state not in ('idle', 'done', 'error'):
-            raise RuntimeError("P3: busy (%s)" % (self.state,))
+            if self._job().get('state') in (None, 'idle') and not self.state.startswith('cal'):
+                # the P3 has no job: what the link still holds is over (a print that ended without
+                # SPLICER_PRINT_END, a cancel the P3 finished by itself, a P3 restart)
+                self._msg('P3: the previous job is over (link state %s), starting the new one' % (self.state,))
+                self.state = 'idle'
+            else:
+                raise RuntimeError("P3: busy (%s)" % (self.state,))
         if self._job().get('state') not in (None, 'idle'):
             raise RuntimeError("P3: the P3 job is %s (finish or reset it first)" % (self._job().get('state'),))
         if isinstance(path, str):
