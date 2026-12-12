@@ -335,6 +335,18 @@ class P3Link:
     async def _rm_print_start(self):
         # the P3 cannot take the print (file checks, plan, P3 busy): error on the console and cancel, instead of
         # the macro's pause waiting for a load that never comes
+        # the file name straight from Klipper: SPLICER_PRINT_START runs at the very start of the file, before the
+        # print_stats update with the new name has reached us (the last one may still name the previous print)
+        try:
+            q = await self.klippy_apis.query_objects({'print_stats': ['filename']})
+            fn = (q.get('print_stats') or {}).get('filename')
+            if fn:
+                self.pr['filename'] = fn
+        except Exception:
+            logging.exception('p3_link: print_stats query')
+        if not self.pr.get('filename'):
+            await self._fail_print(['P3: the printer reports no print file'], running=True)
+            return
         path = self._gcode_path(self.pr.get('filename'))
         try:
             self.core.on_print_start(path, time.monotonic())

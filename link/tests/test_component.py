@@ -37,11 +37,14 @@ class FakeP3(tornado.websocket.WebSocketHandler):
 class Loop:
     def create_task(self, c): return asyncio.ensure_future(c)
 class Klippy:
-    def __init__(s): s.gcode = []
+    def __init__(s): s.gcode = []; s.file = None          # file: print_stats.filename on a query
     async def subscribe_objects(s, o): return {'print_stats': {'state': 'printing', 'filename': 'a.gcode'},
                                                'toolhead': {'position': [0, 0, 0, 10.]}, 'motion_report': {'live_position': [0, 0, 0, 10.]},
                                                'extruder': {'temperature': 205.3, 'target': 210., 'can_extrude': True}}
-    async def query_objects(s, o): return {'configfile': {'settings': {'extruder': {'min_extrude_temp': 180.}}}}
+    async def query_objects(s, o):
+        if 'print_stats' in o:
+            return {'print_stats': {'filename': s.file}} if s.file else {}
+        return {'configfile': {'settings': {'extruder': {'min_extrude_temp': 180.}}}}
     async def run_gcode(s, g): s.gcode.append(g)
 class DB:
     def __init__(s): s.items = {}
@@ -88,8 +91,12 @@ async def main():
     await wait(lambda: comp.ws is not None and FakeP3.conns)
     assert comp.core.calibrated()
     assert not any('SPLICER_PRINT_END' in g for g in server.k.gcode), server.k.gcode   # no end retraction
-    # print start: plan + JOB_START with LOAD_OUT from the stored calibration
+    # print start: plan + JOB_START with LOAD_OUT from the stored calibration. The status update still names the
+    # previous print (or nothing after a restart): the file name comes from a query to Klipper
+    comp.pr['filename'] = 'old.gcode'; server.k.file = 'a.gcode'
     await server.rm['p3_print_start']()
+    assert comp.pr['filename'] == 'a.gcode', comp.pr['filename']
+    server.k.file = None
     await wait(lambda: any(s.startswith('JOB_START') for s in FakeP3.scripts))
     assert any(s.startswith('JOB_ADD_SEGMENTS') for s in FakeP3.scripts)
     js = [s for s in FakeP3.scripts if s.startswith('JOB_START')][0]
