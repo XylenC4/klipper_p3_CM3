@@ -121,13 +121,14 @@ SET_SKEW CLEAR=1</textarea>
     <div id="msgs" class="msgs" style="margin-top:8px"></div>
   </section>
   <section><h2>Mark the printed result</h2>
-    <p style="margin:0 0 8px;color:var(--dim)">With the same settings as the printed file: pick a mark, then click the
-    line in the preview where you saw it. One pair of marks is enough; the two may sit on different rows (each is
-    measured from the colour change of its own row). The arrows move the selected mark
+    <p style="margin:0 0 8px;color:var(--dim)">With the same settings as the printed file. One stretch of the second
+    colour (tool B) between first colour → second → first is enough: mark where the second colour was <b>first</b>
+    seen (a row changing to it) and where it was <b>last</b> seen (the next row, changing back). Pick a mark, then
+    click the line in the preview. The arrows move the selected mark
     by 0.1 mm of filament (also the arrow keys).</p>
     <div class="btns" id="modes">
-      <button id="mFirst" class="sec">New colour first seen</button>
-      <button id="mLast" class="sec">Old colour last seen</button>
+      <button id="mFirst" class="sec">Second colour first seen</button>
+      <button id="mLast" class="sec">Second colour last seen</button>
       <button id="nudgeL" class="sec">◀ 0.1</button>
       <button id="nudgeR" class="sec">0.1 ▶</button>
       <button id="clearM" class="sec">Clear marks</button>
@@ -141,8 +142,9 @@ SET_SKEW CLEAR=1</textarea>
     <ol>
       <li>Load colour A into the input of tool A, colour B into tool B; print the file like any other through the
       P3 link (it is checked and planned as usual).</li>
-      <li>Easiest: mark where the new colour first appeared and the old colour was last seen on one row (above the
-      preview); the page gives the new <code>splice_offset</code> and the blend length. Or read the scale:</li>
+      <li>Easiest: mark where the second colour was first and last seen in one stretch first → second → first
+      colour (above the preview); the page gives the new <code>splice_offset</code> and the blend length. Or read the
+      scale:</li>
       <li>Every line changes colour once. Lines always run left to right; the scale under each line is in mm of
       filament, positive to the right of the zero mark.</li>
       <li>Find the row where the <b>new colour first appears exactly at the zero mark</b>. Its value <i>v</i> (left of
@@ -402,19 +404,17 @@ function nearestE(mx, my) {
   }
   return best ? best.e : null;
 }
-function changeOf(e) {
-  // the colour change a mark belongs to: the nearest one along the filament
-  return last.changes.reduce((a, b) => Math.abs(b.e - e) < Math.abs(a.e - e) ? b : a);
+function changeOf(e, which) {
+  // the colour change a mark belongs to: the nearest change to the second colour ('first') or back from it ('last')
+  const B = settings().toolB;
+  const cs = last.changes.filter(c => which === 'first' ? c.to === B : c.from === B);
+  const pool = cs.length ? cs : last.changes;
+  return pool.reduce((a, b) => Math.abs(b.e - e) < Math.abs(a.e - e) ? b : a);
 }
 function blendRanges() {
-  // the blend [first, last] relative to each marked change (the marks may sit on different rows)
+  // where the second colour was seen: from the first mark to the last one along the printed path
   const f = marks.first, l = marks.last;
-  if (!f || !l) return [];
-  const cf = changeOf(f.e), cl = changeOf(l.e);
-  const dF = f.e - cf.e, dL = l.e - cl.e;
-  if (dL <= dF) return [];
-  const cs = cf === cl ? [cf] : [cf, cl];
-  return cs.map(c => [c.e + dF, c.e + dL]);
+  return f && l && l.e > f.e ? [[f.e, l.e]] : [];
 }
 function result() {
   const out = document.getElementById('result');
@@ -424,20 +424,23 @@ function result() {
   const fmt = v => (v > 0 ? '+' : '') + v.toFixed(1);
   const desc = c => `row ${c.row + 1}, T${c.from} → T${c.to}, trial offset ${fmt(c.v)}`;
   const lines = [];
-  let dF = null, dL = null;
+  let dF = null, dL = null, cF = null, cL = null;
   if (f) {
-    const c = changeOf(f.e); dF = f.e - c.e;
-    lines.push(`New colour first seen <b>${fmt(dF)} mm</b> of filament ${dF >= 0 ? 'after' : 'before'} the planned change (${desc(c)}).`);
-    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - dF)}</b></span> (current ${fmt(cur)} − ${fmt(dF)}): the new colour then starts where the file changes the tool.`);
+    cF = changeOf(f.e, 'first'); dF = f.e - cF.e;
+    lines.push(`Second colour first seen <b>${fmt(dF)} mm</b> of filament ${dF >= 0 ? 'after' : 'before'} the change to it (${desc(cF)}).`);
+    lines.push(`<span class="ok"><b>splice_offset = ${fmt(cur - dF)}</b></span> (current ${fmt(cur)} − ${fmt(dF)}): the colour then changes where the file changes the tool.`);
   }
   if (l) {
-    const c = changeOf(l.e); dL = l.e - c.e;
-    lines.push(`Old colour last seen ${fmt(dL)} mm ${dL >= 0 ? 'after' : 'before'} the planned change (${desc(c)}).`);
+    cL = changeOf(l.e, 'last'); dL = l.e - cL.e;
+    lines.push(`Second colour last seen ${fmt(dL)} mm ${dL >= 0 ? 'after' : 'before'} the change back to the first colour (${desc(cL)}).`);
   }
   if (f && l) {
-    const blend = dL - dF;
-    if (blend < 0) lines.push('<span class="warn">⚠ the old colour is last seen before the new one first appears: swap the marks?</span>');
-    else lines.push(`Blend (both colours): ${blend.toFixed(1)} mm of filament = ${(blend * r.A_fil).toFixed(0)} mm³: the purge on the wipe tower needs at least this (PrusaSlicer purging volume).`);
+    const seen = l.e - f.e, planned = cL.e - cF.e, blend = dL - dF;
+    if (cL.row !== cF.row + 1)
+      lines.push(`<span class="warn">⚠ the marks are not on one stretch of the second colour (rows ${cF.row + 1} and ${cL.row + 1}; the change back follows in row ${cF.row + 2})</span>`);
+    lines.push(`Second colour seen over ${seen.toFixed(1)} mm of filament, planned ${planned.toFixed(1)} mm.`);
+    if (blend < 0) lines.push('<span class="warn">⚠ it is last seen earlier than it first appeared relative to its changes: swap the marks?</span>');
+    else lines.push(`The ${blend.toFixed(1)} mm more (${(blend * r.A_fil).toFixed(0)} mm³) is the blend after the change back: the purge on the wipe tower needs at least this (PrusaSlicer purging volume).`);
   }
   out.innerHTML = lines.map(t => `<div>${t}</div>`).join('');
 }
@@ -483,8 +486,9 @@ function draw(s, r) {
     for (const p of r.paths) {
       const a = Math.max(p.e0, ra), z = Math.min(p.e1, rz);
       if (z <= a || p.e1 <= p.e0) continue;
-      const pa = pointAt(a), pz = pointAt(z);
-      if (!pa || !pz || pa.p !== p) continue;
+      const ta = (a - p.e0) / (p.e1 - p.e0), tz = (z - p.e0) / (p.e1 - p.e0);
+      const pa = { x: p.x0 + ta * (p.x1 - p.x0), y: p.y0 + ta * (p.y1 - p.y0) };
+      const pz = { x: p.x0 + tz * (p.x1 - p.x0), y: p.y0 + tz * (p.y1 - p.y0) };
       g.lineWidth = Math.max(1, p.w * sc * 0.5);
       g.beginPath(); g.moveTo(X(pa.x), Y(pa.y)); g.lineTo(X(pz.x), Y(pz.y)); g.stroke();
     }
