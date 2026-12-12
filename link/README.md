@@ -23,6 +23,7 @@ Paths below are relative to `link/`.
 | `moonraker/components/p3_link/` | Moonraker component (symlinked into Moonraker): `__init__.py` connection to the P3, printer status, remote methods; `core.py` state machine without I/O; `planner.py` splice plan from the G-code file |
 | `config/p3_host.cfg` | Klipper macros: `SPLICER_PRINT_START`, `SPLICER_PRINT_END`, `T0`-`T7`, `SPLICER_CALIBRATE`, `SPLICER_PUSH`, `SPLICER_FEED`, `SPLICER_COLOR_SEEN`, `SPLICER_LOADED`, `SPLICER_UNLOAD`, `SPLICER_STATUS` |
 | `tools/install.sh` | links the component and the macros |
+| `tools/splice_offset_tool.html` | splice offset calibration: a page (open it in a browser, no server) that generates a single-layer test G-code: rows of pad, straight line with a tool change at a trial offset, pad; a scale in mm of filament under every line; reading: `splice_offset = current + row value - scale reading` |
 | `sim/` | simulation: `p3world.py` (the real P3 modules of klipper_p3_CM3 on a simulated filament path, buffer, encoder with errors), `sim_e2e.py` (printer playing G-code + this component's core + the P3), `gcodegen.py` (synthetic slicer output) |
 | `tests/` | `test_planner.py`, `test_component.py` (component against a fake P3 Moonraker over WebSocket; needs tornado) |
 
