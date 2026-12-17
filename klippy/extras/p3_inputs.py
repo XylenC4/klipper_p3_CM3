@@ -63,6 +63,8 @@ class P3Inputs:
         # homed (parked) input is homed again fast to home_1 - fast_margin.
         self.park_length = list(config.getfloatlist('park_length', [0.] * self.count,
                                                     count=self.count))
+        # first homing (position unknown: feed until home_1 triggers; runs on ~0.8 s x speed past it)
+        self.search_speed = config.getfloat('search_speed', 30., above=0.)
         self.fast_speed = config.getfloat('fast_speed', 40., above=0.)
         self.fast_margin = config.getfloat('fast_margin', 5., above=0.)
         self.measure_factor = config.getfloat('measure_factor', 3., above=0.)
@@ -75,9 +77,11 @@ class P3Inputs:
         self.home2_button = config.get('home_2_button', None)
         self.geometry_macro = config.get('geometry_macro', None)
         self.cal_buffer_max = config.getfloat('cal_buffer_max', 250., above=0.)
-        self.cal_return_speed = config.getfloat('cal_return_speed', 5., above=0.)
-        self.cal_feed_speed = config.getfloat('cal_feed_speed', 10., above=0.)
+        self.cal_return_speed = config.getfloat('cal_return_speed', 30., above=0.)
+        self.cal_feed_speed = config.getfloat('cal_feed_speed', 30., above=0.)
         self.cal_speed = config.getfloat('cal_speed', 3., above=0.)
+        # tip to the encoder (the measured positions depend on it: the loop takes part of the run-on)
+        self.cal_encoder_speed = config.getfloat('cal_encoder_speed', 10., above=0.)
         self.cal_length = config.getfloat('cal_length', 50., above=5.)
         # measuring: after the buffer is full, push cal_push mm more (the tip well up the outlet tube, the
         # loop settled), then runs of cal_length until cal_runs in a row agree within cal_spread mm (max-min),
@@ -389,10 +393,10 @@ class P3Inputs:
         self._move(i, at - moved, speed)
     def _do_measure(self, i):
         # the filament was put to its park position by hand: that is the origin. Feed at
-        # measure_factor x feed_speed to home_1, home (back off, approach slowly), retract to the origin;
+        # measure_factor x search_speed to home_1, home (back off, approach slowly), retract to the origin;
         # the trigger position is this input's park_length.
         self._check_start(i)
-        speed = self.measure_factor * self.feed_speed
+        speed = self.measure_factor * self.search_speed
         self.prompt = 'input %d: measuring the park length' % (i + 1,)
         self._feed_to_home(i, speed)
         self.park_length[i] = 0.
@@ -435,7 +439,7 @@ class P3Inputs:
             self._home_edge_and_park(i, self.fast_speed)
             return
         # position unknown: feed to home_1, home, park
-        self._feed_to_home(i, self.feed_speed)
+        self._feed_to_home(i, self.search_speed)
         self._home_edge_and_park(i)
     def _do_unload(self, i):
         inp = self.inputs[i]
@@ -456,6 +460,10 @@ class P3Inputs:
     # Path calibration: home on home_1, feed through the encoder, fill the buffer, then calibrate the
     # encoder against the drive steps (both drives move together; feeding past a full buffer pushes the
     # filament out past the encoder 1:1, measured 2026-12-07)
+    def run_on(self, speed):
+        # how far a move that stops on a condition goes on past it: what is queued plus the deceleration
+        a = self.accel if self.accel > 0. else 500.
+        return self.flow_lead * speed + speed * speed / (2. * a)
     def _move2(self, i, dist, speed, cond=None):
         # both drives together, continuous
         return self._flow(i, [(self.mstepper, 1.), (self.out_stepper, 1.)], dist, speed, cond)
@@ -475,7 +483,7 @@ class P3Inputs:
             self._edge(i, self.home_endstop, 'home_1', 3. * self.fast_margin,
                        self.approach_speed, True)
         else:
-            self._feed_to_home(i, self.feed_speed)
+            self._feed_to_home(i, self.search_speed)
         self._move(i, -self.back_off, self.approach_speed)
         return self._edge(i, self.home_endstop, 'home_1', 3. * self.back_off,
                           self.approach_speed, True)
@@ -490,7 +498,7 @@ class P3Inputs:
         # both drives forward until the encoder turns; returns the position where the tip reached it
         ms = self.mstepper
         self.encoder.offset_steps = self.encoder.steps
-        self._move2(i, max(0., limit - ms.commanded_pos), self.cal_feed_speed,
+        self._move2(i, max(0., limit - ms.commanded_pos), self.cal_encoder_speed,
                     cond=lambda: self.encoder.get_position() >= 0.5)
         e = self._enc()
         if e < 0.5:
@@ -511,7 +519,7 @@ class P3Inputs:
         self._move(i, -self.back_off, self.approach_speed)
         # the retract runs on for what was queued (flow_lead x speed): home_1 can be that far + back_off behind
         try:
-            return self._edge(i, self.home_endstop, 'home_1', self.chunk + self.back_off + 5.,
+            return self._edge(i, self.home_endstop, 'home_1', self.run_on(speed) + self.chunk + self.back_off + 5.,
                               self.approach_speed, True)
         except _Stopped:
             raise
@@ -542,7 +550,8 @@ class P3Inputs:
         self.prompt = 'input %d: filling the buffer' % (i + 1,)
         self._fill_buffer(i)
         self.prompt = 'input %d: pushing out' % (i + 1,)
-        need = self.cal_min_margin + self.cal_max_runs * self.cal_length + 30.
+        # (+ what the retract to buffer_min runs on past it)
+        need = self.cal_min_margin + self.cal_max_runs * self.cal_length + 30. + self.run_on(self.cal_return_speed)
         self._move2(i, max(self.cal_push, need), self.cal_feed_speed)
         # 3. encoder runs while retracting with the buffer empty (loop at its stop: every mm the drives
         # pull back passes the scroll wheel; measured 2026-12-07: +0.07 %, feeding with a full buffer

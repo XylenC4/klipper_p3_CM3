@@ -62,9 +62,16 @@ class P3Job:
         # reference is (mm): the fit pulls towards the start scale until the references span enough E
         self.scale_sigma_default = config.getfloat('scale_sigma', 0.02, above=0.)
         self.ref_sigma = config.getfloat('reference_sigma', 0.5, above=0.)
-        self.feed_speed = config.getfloat('feed_speed', 15., above=0.)
-        self.refill_speed = config.getfloat('refill_speed', 15., above=0.)
-        self.unload_speed = config.getfloat('unload_speed', 8., above=0., maxval=8.)
+        # speeds: FEED_TEST on the unit 2026-12-17 found no slip from 3 to 60 mm/s both ways (both drives)
+        self.feed_speed = config.getfloat('feed_speed', 30., above=0.)
+        self.refill_speed = config.getfloat('refill_speed', 60., above=0.)
+        self.unload_speed = config.getfloat('unload_speed', 30., above=0., maxval=60.)
+        # tip to the encoder: stops on the encoder and runs on past it; what the loop takes meanwhile does not
+        # reach the wheel, so the measured tip_at_encoder depends on this speed (kept at 15: splice_offset was
+        # calibrated with it)
+        self.encoder_speed = config.getfloat('encoder_speed', 15., above=0.)
+        # loading wizard 'tip back': stops on the encoder, runs on ~0.8 s x speed past it
+        self.tip_back_speed = config.getfloat('tip_back_speed', 15., above=0.)
         self.refill_margin = config.getfloat('refill_margin', 20., above=2.)
         # cut-off without room: how long the P3 waits for JOB_PUSH_OUT (tube unclamped), the extra push past the gear
         self.unclamp_timeout = config.getfloat('unclamp_timeout', 1800., above=0.)
@@ -86,8 +93,8 @@ class P3Job:
         self.end_out = config.getfloat('end_out', 100., minval=0.)
         # the last approach mm of a refill fill the buffer at approach_speed (feed = that + the printer's rate):
         # the drive queues ~0.7 s ahead, so the buffer fills on past the buffer_max sensor by fill speed x 0.7 s
-        # (15 mm/s: ~10 mm, beyond full)
-        self.approach = config.getfloat('approach', 30., minval=0.)
+        # (15 mm/s: ~12 mm, 60 mm/s: ~50 mm, beyond full): approach scaled with refill_speed
+        self.approach = config.getfloat('approach', 70., minval=0.)
         self.approach_speed = config.getfloat('approach_speed', 4., above=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
@@ -378,8 +385,12 @@ class P3Job:
         self._set('drain', 'extruder went back: the P3 takes %.0f mm back' % (excess,))
         self._check_stop()
         self.inp.busy = self.cur + 1
-        self.sp._sync(-excess, self.refill_speed)
+        self.sp._sync(-excess, self._refill_v())
         self.inp._settle()
+    def _refill_v(self):
+        # calibration_sensor max refills up to the buffer_max edge every time: at 30 mm/s the simulation saw a
+        # cut on an empty buffer (2026-12-17), so that mode keeps the earlier 15 mm/s
+        return min(self.refill_speed, 15.) if self.cal_sensor == 'max' else self.refill_speed
     def _feed(self, dist, speed, cond=None):
         # both drives (the input at the blade and the string), tracked; returns (moved, at)
         self._check_stop()
@@ -446,7 +457,7 @@ class P3Job:
         # None if a buffer_min calibration may start now (running: may go on), else the reason. A running one
         # keeps half the clearance as hysteresis (rate jitter, retractions)
         r = self._cal_rate()
-        v = self.refill_speed
+        v = self._refill_v()
         if r > self.cal_rate_limit * v:
             return "printer too fast (%.1f mm/s)" % (r,)
         # refill from min to max while the printer goes on: the drive moves full * v / (v - r)
@@ -458,7 +469,7 @@ class P3Job:
     def _cal_refill_ok(self, level):
         # the running calibration can still refill to buffer_max before the next cut
         r = self._cal_rate()
-        v = self.refill_speed
+        v = self._refill_v()
         if r >= v:
             return False
         return self._cal_room() >= (self._buf_max() - level) * v / (v - r)
@@ -780,7 +791,7 @@ class P3Job:
                         inp._settle()
                         self.tip_at_encoder = round(sp.head - self._enc(), 1)
                         continue
-                    moved, at = self._feed(dist, self.feed_speed, ph[2])
+                    moved, at = self._feed(dist, self.encoder_speed, ph[2])
                     if at is not None or self._enc() >= 0.5:
                         inp._settle()
                         self.tip_at_encoder = round(sp.head - self._enc(), 1)
@@ -805,7 +816,7 @@ class P3Job:
                         self._check_stop()
                         self.inp.busy = self.cur + 1
                         goal = self._enc() - back
-                        self.sp._sync(-(back + self.buffer_capacity), self.feed_speed,
+                        self.sp._sync(-(back + self.buffer_capacity), self.tip_back_speed,
                                       cond=lambda: self._enc() <= goal + 0.2)
                         inp._settle()
                     self._set('loading', 'waiting for the printer to load')
@@ -839,7 +850,7 @@ class P3Job:
                     self._drain(level - target)
                 elif R is not None and cut_room is not None and R <= cut_room + 0.5:
                     self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,))
-                    self._feed(R, self.refill_speed)
+                    self._feed(R, self._refill_v())
                 elif level is not None and level < target - 10. and (R is None or R > target - level
                                                                       or cut_room > 1.):
                     lim = target - level
@@ -848,7 +859,7 @@ class P3Job:
                     if R is not None:
                         lim = min(lim, max(0., R - 1.))    # never up to the cut: that needs room first
                     self._set('refill', 'buffer %.0f mm below the loading level' % (target - level,))
-                    self._feed(lim, self.refill_speed)
+                    self._feed(lim, self._refill_v())
                 else:
                     self.inp.busy = 0
                     self._set('loading', 'waiting for the printer to load')
@@ -872,7 +883,7 @@ class P3Job:
                     self._set('refill', 'plan end: buffer %.0f mm below what the print still needs' % (end_room,))
                     cond, seen = self._max_cond()
                     head0 = sp.head
-                    moved, at = self._feed(end_room, self.refill_speed, cond)
+                    moved, at = self._feed(end_room, self._refill_v(), cond)
                     if at is not None:
                         self._max_event(head0, at, seen, moved)
                     self.calibrating = False
@@ -884,13 +895,13 @@ class P3Job:
             if R is not None and R <= cut_room + 0.5:
                 self._set('feed', 'to the cut for joint %d' % (self.joints_made + 1,) if self._next_joint()
                           else 'to the last cut (%.0f mm past the print)' % (self.end_out_job,))
-                self._feed(R, self.refill_speed)
+                self._feed(R, self._refill_v())
                 continue
             if R is not None and R <= room + 0.5:
                 # the cut comes within this fill: up to the level the splice's push still fits on
                 if cut_room > self.refill_margin:
                     self._set('refill', 'buffer %.0f mm below the level before the cut' % (cut_room,))
-                    self._feed(cut_room, self.refill_speed)
+                    self._feed(cut_room, self._refill_v())
                     continue
                 self.inp.busy = 0
                 self._set('wait', 'room for the splice: the printer uses %.0f mm first' % (R - max(0., cut_room),))
@@ -909,7 +920,7 @@ class P3Job:
                     lim = min(lim, max(0., R - 1.))        # never up to the cut: that waits for room first
                 # fast up to `approach` below the fill level (estimate), the rest slowly
                 fast = max(0., min(lim, room - self.approach))
-                moved, at = self._feed(fast, self.refill_speed, cond) if fast > 0.5 else (0., None)
+                moved, at = self._feed(fast, self._refill_v(), cond) if fast > 0.5 else (0., None)
                 if at is None and lim - moved > 0.05:
                     # (the buffer fills at approach_speed: the printer's own rate on top)
                     # (buffer_max mode ends every refill at the sensor: half of it, retractions push in on top)
@@ -918,7 +929,7 @@ class P3Job:
                     if self.cal_sensor == 'max':
                         slow = self.approach_speed
                     else:
-                        slow = min(self.refill_speed, self.approach_speed + max(0., self.rate))
+                        slow = min(self._refill_v(), self.approach_speed + max(0., self.rate))
                     m2, a2 = self._feed(lim - moved, slow, cond)
                     if a2 is not None:
                         at = moved + a2
@@ -936,7 +947,7 @@ class P3Job:
                         self._fail("buffer_max not reached: %.0f mm fed, only %.0f mm left through the encoder"
                                    % (moved, moved - kept))
                     self.warnings['feed'] = "the printer takes more than the P3 feeds (%.0f mm/s)" % (
-                        self.refill_speed,)
+                        self._refill_v(),)
                     self.calibrating = False
                 continue
             self.inp.busy = 0
@@ -1006,7 +1017,8 @@ class P3Job:
             self._fail("home_1 did not release while unloading")
         inp._move(a, -inp.back_off, inp.approach_speed)
         try:
-            trig = inp._edge(a, inp.home_endstop, 'home_1', inp.chunk + inp.back_off + 5., inp.approach_speed, True)
+            trig = inp._edge(a, inp.home_endstop, 'home_1', inp.run_on(self.unload_speed) + inp.chunk + inp.back_off + 5.,
+                             inp.approach_speed, True)
         except p3_inputs._Stopped:
             raise
         except self.printer.command_error:
@@ -1356,7 +1368,7 @@ class P3Job:
         inp.busy = self.cur + 1
         d = self.end_left + self.push_out_extra
         self._set('end', 'pushing the cut piece out (%.0f mm)' % (d,))
-        sp._out(d, self.refill_speed)
+        sp._out(d, self._refill_v())
         inp._settle()
         self.end_left = 0.
         self.end_cut = 'done'
@@ -1448,7 +1460,7 @@ class P3Job:
         d = min(room, self.end_left)
         inp.busy = self.cur + 1
         self._set('end', 'pushing the cut piece out (%.0f mm left)' % (self.end_left,))
-        sp._out(d, self.refill_speed)
+        sp._out(d, self._refill_v())
         inp._settle()
         self.end_left -= d
         if self.end_trig is not None and not self._pressed(inp.btn_home):
@@ -1536,7 +1548,7 @@ class P3Job:
         times = self.splice_times
         t = sum(times) / len(times) if times else self.splice_time_default
         usable = max(0., self._buf_max() - self._buf_min() - self.refill_margin)
-        return {'feed_speed': self.refill_speed, 'splice_time': round(t, 1), 'buffer_usable': round(usable, 1),
+        return {'feed_speed': self._refill_v(), 'splice_time': round(t, 1), 'buffer_usable': round(usable, 1),
                 'max_rate': round(usable / t, 2) if t > 0. else 0., 'min_segment': self.min_segment,
                 'first_min': round(self._first_min(), 1) if self.sp is not None else None}
     def get_status(self, eventtime):
