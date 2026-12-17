@@ -99,7 +99,7 @@ class P3Inputs:
         self.cal_tolerance = config.getfloat('cal_tolerance', 0.10, above=0., maxval=0.5)
         # FEED_TEST: settle feed after filling (slow), highest speed allowed
         self.ft_settle = config.getfloat('feed_test_settle', 20., minval=0.)
-        self.ft_max_speed = config.getfloat('feed_test_max_speed', 60., above=0.)
+        self.ft_max_speed = config.getfloat('feed_test_max_speed', 100., above=0.)
         self.path_cal = {}
         self.feed_test = {}
         self.out_stepper = self.encoder = self.btn_buffer_max = None

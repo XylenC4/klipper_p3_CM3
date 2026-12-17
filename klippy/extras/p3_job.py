@@ -64,7 +64,7 @@ class P3Job:
         self.ref_sigma = config.getfloat('reference_sigma', 0.5, above=0.)
         # speeds: FEED_TEST on the unit 2026-12-17 found no slip from 3 to 60 mm/s both ways (both drives)
         self.feed_speed = config.getfloat('feed_speed', 30., above=0.)
-        self.refill_speed = config.getfloat('refill_speed', 60., above=0.)
+        self.refill_speed = config.getfloat('refill_speed', 80., above=0.)
         self.unload_speed = config.getfloat('unload_speed', 30., above=0., maxval=60.)
         # tip to the encoder: stops on the encoder and runs on past it; what the loop takes meanwhile does not
         # reach the wheel, so the measured tip_at_encoder depends on this speed (kept at 15: splice_offset was
@@ -93,8 +93,8 @@ class P3Job:
         self.end_out = config.getfloat('end_out', 100., minval=0.)
         # the last approach mm of a refill fill the buffer at approach_speed (feed = that + the printer's rate):
         # the drive queues ~0.7 s ahead, so the buffer fills on past the buffer_max sensor by fill speed x 0.7 s
-        # (15 mm/s: ~12 mm, 60 mm/s: ~50 mm, beyond full): approach scaled with refill_speed
-        self.approach = config.getfloat('approach', 70., minval=0.)
+        # (15 mm/s: ~12 mm, 80 mm/s: ~70 mm, beyond full): approach scaled with refill_speed
+        self.approach = config.getfloat('approach', 90., minval=0.)
         self.approach_speed = config.getfloat('approach_speed', 4., above=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
