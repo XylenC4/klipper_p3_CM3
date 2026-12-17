@@ -58,6 +58,10 @@ class P3Splice:
         self.feed_speed = config.getfloat('feed_speed', 15., above=0.)
         self.out_speed = config.getfloat('out_speed', 15., above=0.)
         self.align_speed = config.getfloat('align_speed', 10., above=0.)
+        # right after a cut, together: the outgoing drive pulls the piece's tail into the core, the input goes
+        # back to its park position
+        self.cut_out_speed = config.getfloat('cut_out_speed', 30., above=0.)
+        self.cut_park_speed = config.getfloat('cut_park_speed', 60., above=0.)
         self.advance_speed = config.getfloat('advance_speed', 40., above=0.)
         self.compress_speed = config.getfloat('compress_speed', 5., above=0.)
         self.heat_power = config.getfloat('heat_power', 0.70, above=0., maxval=0.75)
@@ -244,6 +248,21 @@ class P3Splice:
         self.inp._settle()
         if self._pressed('home_1'):
             self._fail("home_1 still sees filament after aligning the cut piece (not cut through?)")
+    def _align_and_park(self, i, tail, trig):
+        # after a cut, both at once: the piece's tail into the splice core (outgoing) and input i back to its park
+        # position (ingoing); they move apart. home_1 must be free afterwards (cut through, input parked)
+        inp = self.inp
+        self._set('align', 'piece tail %.1f -> %.1f mm, input %d to park' % (tail, self.splice_at, i + 1))
+        out = self.splice_at - tail
+        back = trig - inp._park_len(i) - inp.mstepper.commanded_pos
+        inp._parallel(i, [(inp.out_stepper, out, self.cut_out_speed),
+                          (inp.mstepper, back, self.cut_park_speed)])
+        self._track(out)
+        inp._settle()
+        if self._pressed('home_1'):
+            self._fail("home_1 still sees filament after the cut (not cut through?)")
+        inp.inputs[i]['homed'] = True
+        inp.inputs[i]['error'] = ''
     def _params(self, gcmd, old=None):
         old = old or self.defaults
         p = {'heat': gcmd.get_float('HEAT', old['heat'], minval=-10., maxval=10.),
@@ -274,8 +293,7 @@ class P3Splice:
         self.status['round'] = ses['round']
         self.status['from'], self.status['to'] = cur + 1, nxt + 1
         tail, trig = self._cut(cur)
-        self._align(tail)
-        self._park_input(cur, trig)
+        self._align_and_park(cur, tail, trig)
         self._splice(nxt, p['heat_s'], p['compression_mm'], p['cool_s'])
         if self.usage is not None:
             self.usage.add_splice()

@@ -298,6 +298,31 @@ class P3Inputs:
         if at_seen is None and cond is not None and cond():
             at_seen = sign * st['done']
         return sign * st['done'], at_seen
+    def _parallel(self, i, moves):
+        # independent moves started together, one per stepper: [(manual_stepper, dist, speed)], each one
+        # trapezoid (no condition, no stop in between: keep them short); returns when all are done
+        self._check_stop(i)
+        a = self.accel if self.accel > 0. else 500.
+        steppers = [m[0] for m in moves]
+        for ms in steppers:
+            ms.sync_print_time()
+        t0 = max(ms.next_cmd_time for ms in steppers)
+        for ms, dist, speed in moves:
+            if abs(dist) < 1e-6:
+                continue
+            sign = 1. if dist > 0. else -1.
+            d = abs(dist)
+            v = min(speed, math.sqrt(d * a))
+            at = v / a
+            ct = max(0., (d - v * v / a) / v)
+            ms.trapq_append(ms.trapq, t0, at, ct, at, ms.commanded_pos, 0., 0., sign, 0., 0., 0., v, a)
+            ms.commanded_pos += sign * d
+            ms.next_cmd_time = t0 + 2. * at + ct
+            ms.motion_queuing.note_mcu_movequeue_activity(ms.next_cmd_time)
+            if self.usage is not None and ms is self.out_stepper:
+                self.usage.add_length(sign * d)
+        self._wait_axes([(ms, 1.) for ms in steppers])
+        self._check_stop(i)
     def _wait_axes(self, axes):
         for ms, f in axes:
             ms.sync_print_time()

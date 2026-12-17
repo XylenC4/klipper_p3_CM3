@@ -978,8 +978,7 @@ class P3Job:
         inp.busy = a + 1
         tail, trig = sp._cut(a)
         c = sp.head - tail
-        sp._align(tail)
-        sp._park_input(a, trig)
+        sp._align_and_park(a, tail, trig)
         self._set('splice', 'joint %d: input %d -> %d (%s: %.1f s, %.1f mm, %.1f s)'
                   % (k, a + 1, b + 1, key, heat, comp, cool))
         sp._splice(b, heat, comp, cool)
