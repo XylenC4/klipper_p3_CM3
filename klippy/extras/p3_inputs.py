@@ -499,8 +499,9 @@ class P3Inputs:
         return self.encoder.get_position()
     def _buffer_full(self):
         return self.btn_buffer_max.get_status()['state'] == 'PRESSED'
-    def _home1_edge(self, i):
-        # exact home_1 edge (fast from the park position if parked), returns the trigger position
+    def _home1_edge(self, i, on_hit=None):
+        # exact home_1 edge (fast from the park position if parked), returns the trigger position; on_hit() is
+        # called when home_1 is first seen (before the back-off and the slow approach)
         if self.inputs[i]['homed'] and self.park_length[i] > 0.:
             self._move(i, self.park_length[i] - self.fast_margin, self.fast_speed)
             if self._home_triggered():
@@ -509,6 +510,8 @@ class P3Inputs:
                        self.approach_speed, True)
         else:
             self._feed_to_home(i, self.search_speed)
+        if on_hit is not None:
+            on_hit()
         self._move(i, -self.back_off, self.approach_speed)
         return self._edge(i, self.home_endstop, 'home_1', 3. * self.back_off,
                           self.approach_speed, True)

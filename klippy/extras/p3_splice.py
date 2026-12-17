@@ -163,6 +163,9 @@ class P3Splice:
         raise self.printer.command_error("SPLICE_TUNE: " + msg)
     # heating within the SPLICE_HEAT soft limits (shared bookkeeping with the macro)
     def _heat(self, t):
+        self._heat_end(t, self._heat_on(t))
+    def _heat_on(self, t):
+        # heater on for t s within the SPLICE_HEAT soft limits (waits for them); returns (start, hist)
         mac = self.printer.lookup_object('gcode_macro ' + self.heat_macro)
         v = mac.variables
         max_power, max_time = float(v['max_power']), float(v['max_time'])
@@ -189,13 +192,24 @@ class P3Splice:
         start = self._now()
         try:
             self._gc("SET_PIN PIN=%s VALUE=%.3f" % (self.heater_pin, self.heat_power))
-            self._sleep(t)
+        except Exception:
+            self._heat_off(t, (start, hist))
+            raise
+        return start, hist
+    def _heat_end(self, t, on):
+        # the rest of the t s since the heater went on, then off
+        try:
+            self._sleep(max(0., t - (self._now() - on[0])))
         finally:
-            self._heater_off()
-            off = self._now()
-            on_time = max(0., min(t, off - start))
-            v['last_off'] = off
-            v['hist'] = hist + [[off, round(on_time, 2)]]
+            self._heat_off(t, on)
+    def _heat_off(self, t, on):
+        start, hist = on
+        v = self.printer.lookup_object('gcode_macro ' + self.heat_macro).variables
+        self._heater_off()
+        off = self._now()
+        on_time = max(0., min(t, off - start))
+        v['last_off'] = off
+        v['hist'] = hist + [[off, round(on_time, 2)]]
     # one splice: the piece's tail sits at splice_at, input b is parked
     def _splice(self, b, heat, comp, cool):
         inp = self.inp
@@ -206,9 +220,19 @@ class P3Splice:
         ms = inp.mstepper
         ms.do_enable(True)
         ms.do_set_position(0.)
-        trig = inp._home1_edge(b)
+        # preheat: the heater goes on as soon as B's tip first reaches home_1, while its edge is found
+        on = []
+        try:
+            trig = inp._home1_edge(b, on_hit=lambda: on.append(self._heat_on(heat)))
+        except BaseException:
+            if on:
+                self._heat_off(heat, on[0])
+            raise
         ms.do_set_position(ms.commanded_pos - trig)          # 0 = B's tip at the home_1 trigger
-        self._heat(heat)
+        if on:
+            self._heat_end(heat, on[0])
+        else:
+            self._heat(heat)
         self._set('delay', '%.1f s' % (self.delay,))
         self._sleep(self.delay)
         self._fans(True)
