@@ -93,7 +93,11 @@ class P3Inputs:
         self.cal_max_to_encoder = config.getfloat('cal_max_to_encoder', 1400., above=0.)
         self.cal_max_fill = config.getfloat('cal_max_fill', 1200., above=0.)
         self.cal_tolerance = config.getfloat('cal_tolerance', 0.10, above=0., maxval=0.5)
+        # FEED_TEST: settle feed after filling (slow), highest speed allowed
+        self.ft_settle = config.getfloat('feed_test_settle', 20., minval=0.)
+        self.ft_max_speed = config.getfloat('feed_test_max_speed', 60., above=0.)
         self.path_cal = {}
+        self.feed_test = {}
         self.out_stepper = self.encoder = self.btn_buffer_max = None
         self.btn_buffer_min = self.btn_home2 = None
         self.prompt = ''
@@ -123,7 +127,8 @@ class P3Inputs:
                           ('PATH_CALIBRATE', self.cmd_PATH_CALIBRATE_help),
                           ('PATH_CALIBRATE_APPLY', self.cmd_PATH_CALIBRATE_APPLY_help),
                           ('PATH_CALIBRATE_CONTINUE', self.cmd_PATH_CALIBRATE_CONTINUE_help),
-                          ('PATH_CALIBRATE_ABORT', self.cmd_PATH_CALIBRATE_ABORT_help)):
+                          ('PATH_CALIBRATE_ABORT', self.cmd_PATH_CALIBRATE_ABORT_help),
+                          ('FEED_TEST', self.cmd_FEED_TEST_help)):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=desc)
     def _handle_mcu_identify(self):
         ms = self.printer.lookup_object('manual_stepper ' + self.stepper_name)
@@ -667,6 +672,124 @@ class P3Inputs:
         self._park(i, self._back_to_home1(i, self.cal_return_speed))
         res['state'], res['stage'] = 'done', 'done'
         return res
+    # Feed speed test: drive steps against the encoder at rising speeds, both drives together. Feeding is
+    # measured with the buffer full (the loop is at its stop: every mm fed comes out past the encoder),
+    # retracting with the buffer empty (every mm pulled back passes the encoder). Per speed: fill, settle,
+    # REPEAT runs forward, empty, REPEAT runs back, so the free end stays near the encoder. A direction stops
+    # at the first speed whose runs read more than MAX_SLIP % below the reference runs (slow, cal_speed).
+    def _do_feed_test(self, i):
+        res = self.feed_test
+        self._check_start(i)
+        self.prompt = 'input %d: homing on home_1' % (i + 1,)
+        self._set_zero(self._home1_edge(i))
+        self.inputs[i]['homed'] = False
+        self.prompt = 'input %d: feeding to the encoder' % (i + 1,)
+        res['encoder'] = round(self._feed_to_encoder(i, self.cal_max_to_encoder), 1)
+        L, n = res['length'], res['repeat']
+        speeds = [self.cal_speed] + res['speeds']
+        stopped = {'feed': False, 'retract': False}
+        mm_min = self.btn_buffer_min
+        def runs(direction, v):
+            out = []
+            for k in range(n):
+                e0 = self._enc()
+                self._move2(i, direction * L, v)
+                out.append(round(direction * (self._enc() - e0), 3))
+            return out
+        def entry(direction, v, r):
+            name = 'feed' if direction > 0 else 'retract'
+            ref = res[name][0]['mean'] if res[name] else None
+            mean = sum(r) / len(r)
+            e = {'speed': v, 'runs': r, 'mean': round(mean, 3),
+                 'slip': round(100. * (1. - mean / ref), 2) if ref else 0.}
+            res[name].append(e)
+            if ref and e['slip'] > res['max_slip']:
+                stopped[name] = True
+            return e
+        for v in speeds:
+            if stopped['feed'] and stopped['retract']:
+                break
+            res['speed_now'] = v
+            if not stopped['feed']:
+                self.prompt = 'input %d: filling the buffer' % (i + 1,)
+                self._fill_buffer(i)
+                self._move2(i, self.ft_settle, self.cal_speed)    # the pressed loop gives filament back first
+                self.prompt = 'input %d: feeding at %.0f mm/s' % (i + 1, v)
+                r = runs(1., v)
+                self._settle()
+                if not self._buffer_full():
+                    self._fail(i, "buffer_max released while feeding: the free end was held?")
+                entry(1., v, r)
+            if not stopped['retract']:
+                self.prompt = 'input %d: emptying the buffer' % (i + 1,)
+                self._move2(i, -(self.cal_buffer_max + 100.), self.cal_return_speed,
+                            cond=lambda: self._pressed(mm_min))
+                self._settle()
+                if not self._pressed(mm_min):
+                    self._fail(i, "buffer_min not reached when retracting")
+                self._move2(i, -self.cal_min_margin, self.cal_speed)
+                if self._enc() < n * L + 15.:
+                    # not enough string past the encoder (first round): push some out at the slow speed
+                    self._fill_buffer(i)
+                    self._move2(i, n * L + 30. - self._enc(), self.cal_feed_speed)
+                    self._move2(i, -(self.cal_buffer_max + 100.), self.cal_return_speed,
+                                cond=lambda: self._pressed(mm_min))
+                    self._settle()
+                    self._move2(i, -self.cal_min_margin, self.cal_speed)
+                self.prompt = 'input %d: retracting at %.0f mm/s' % (i + 1, v)
+                r = runs(-1., v)
+                self._settle()
+                if not self._pressed(mm_min):
+                    self._fail(i, "buffer_min released while retracting")
+                entry(-1., v, r)
+        res['speed_now'] = None
+        self.prompt = 'input %d: returning to park' % (i + 1,)
+        self._park(i, self._back_to_home1(i, self.cal_return_speed))
+        res['state'] = 'done'
+        return res
+    def _run_feed_test(self, i):
+        try:
+            return self._do_feed_test(i)
+        finally:
+            if self.feed_test.get('state') == 'running':
+                self.feed_test['state'] = 'failed'
+            self._settle()
+            self.out_stepper.do_enable(False)
+    cmd_FEED_TEST_help = "Feed speed test against the encoder (filament end free at the outlet, path" \
+        " empty): FEED_TEST [INPUT=1] [SPEEDS=5,10,15,20,25,30,40] [LENGTH=50] [REPEAT=2] [MAX_SLIP=3]"
+    def cmd_FEED_TEST(self, gcmd):
+        if None in (self.out_stepper, self.encoder, self.btn_buffer_max, self.btn_buffer_min):
+            raise gcmd.error("FEED_TEST needs outgoing_stepper, encoder, buffer_max_button and"
+                             " buffer_min_button in [%s]" % (self.name,))
+        i = gcmd.get_int('INPUT', 1, minval=1, maxval=self.active) - 1
+        try:
+            speeds = [float(v) for v in gcmd.get('SPEEDS', '5,10,15,20,25,30,40').split(',') if v.strip()]
+        except ValueError:
+            raise gcmd.error("FEED_TEST: SPEEDS is a list of mm/s, e.g. 5,10,20")
+        if not speeds or min(speeds) <= 0. or max(speeds) > self.ft_max_speed:
+            raise gcmd.error("FEED_TEST: speeds must be within 0..%.0f mm/s" % (self.ft_max_speed,))
+        if self.busy:
+            raise gcmd.error("%s: input %d is busy" % (self.name, self.busy))
+        if self.path_cal.get('state') == 'wait':
+            raise gcmd.error("PATH_CALIBRATE is waiting (PATH_CALIBRATE_ABORT first)")
+        self.feed_test = {'input': i + 1, 'state': 'running', 'speeds': sorted(speeds),
+                          'length': gcmd.get_float('LENGTH', 50., minval=10., maxval=150.),
+                          'repeat': gcmd.get_int('REPEAT', 2, minval=1, maxval=5),
+                          'max_slip': gcmd.get_float('MAX_SLIP', 3., above=0.),
+                          'reference': self.cal_speed, 'feed': [], 'retract': [], 'speed_now': None}
+        gcmd.respond_info("FEED_TEST: homing the cam")
+        self.printer.lookup_object('gcode').run_script_from_command("CAM_HOME")
+        res = self._run(i, self._run_feed_test)
+        gcmd.respond_info("FEED_TEST input %d: %d x %.0f mm per speed, encoder mm per run, slip vs %.0f mm/s"
+                          % (i + 1, res['repeat'], res['length'], res['reference']))
+        for name in ('feed', 'retract'):
+            for e in res[name]:
+                gcmd.respond_info("  %-7s %5.1f mm/s: %s -> %.2f mm, slip %+.2f %%" % (
+                    name, e['speed'], " / ".join("%.2f" % r for r in e['runs']), e['mean'], e['slip']))
+            ok = [e['speed'] for e in res[name] if e['slip'] <= res['max_slip']]
+            res['max_ok_' + name] = max(ok) if ok else None
+        gcmd.respond_info("FEED_TEST: fastest within %.1f %% slip: feed %s, retract %s mm/s" % (
+            res['max_slip'], res['max_ok_feed'], res['max_ok_retract']))
     # Commands
     def _input(self, gcmd):
         return gcmd.get_int('INPUT', minval=1, maxval=self.active) - 1
@@ -806,6 +929,7 @@ class P3Inputs:
         return {'busy': self.busy, 'count': self.active, 'park_length': list(self.park_length),
                 'prompt': self.prompt,
                 'measured': list(self.measured), 'path_cal': dict(self.path_cal),
+                'feed_test': dict(self.feed_test),
                 'inputs': [{'state': self._state(i),
                             'detected': self._detected(i),
                             'homed': inp['homed'], 'error': inp['error']}
