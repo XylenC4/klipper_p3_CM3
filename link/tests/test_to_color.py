@@ -72,6 +72,8 @@ for scale in (None, 0.91072):
     assert core.state != 'error' and not W.errors and job.splices == 1, (core.error, W.errors, job.splices)
     assert abs(job.joint_c[0] - first - 5.) < 1.5 and abs(st['out'] - 100.) < 3. and abs(store['path'] - NOZZLE) < 5., \
         (job.joint_c, first, st, store)
+    run_ = job.cal_run
+    assert run_ and run_['scale_max'] == core.cfg['cal_scale_max'] and abs(run_['tube'] + run_['hotend'] - store['path']) < 0.2, run_
     print('  first piece %.1f mm (shortest %.1f), tip %.0f mm past the encoder, scale %s' % (job.joint_c[0], first, st['out'], scale))
 # length 40 mm too long: the colour shows while it still extrudes by itself -> stops there
 core, st, store = go(False, H + 100., 1.01, early=True)

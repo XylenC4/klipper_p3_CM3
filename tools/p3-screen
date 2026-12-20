@@ -193,6 +193,9 @@ EC_STEPS = [('Home the cam, the blade and the input', 'home'), ('Feed to the enc
             ('Fill the buffer', 'fill'), ('Push to 50 mm before the extruder', 'push'),
             ('Into the extruder gears (by hand)', ''), ('Heat, extrude to the nozzle (by hand)', ''),
             ('Result: save or discard', '')]
+CW_STEPS = ['Home the cam, the blade and both inputs', 'Splice the colour change', 'Feed to the encoder',
+            'Fill the buffer', 'Push the tip just out of the P3', 'To the extruder and the nozzle (by hand)',
+            'Measure the scale, cut off']
 CW_TUBE_RANGE = (200, 1000)                # mm, P3 outlet -> extruder (estimate)             # colour seen (calibration) / loaded (manual load)
 JOB_ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending', 'unloading')
 SEG_COL = [(66, 133, 244), (234, 67, 53), (251, 188, 5), (52, 168, 83), (171, 71, 188), (0, 172, 193),
@@ -2217,16 +2220,68 @@ class Screen:
             d.text((24, 361), self.message[:70], font=self.f_small, fill=(240, 110, 110))
         self.draw_bar(d, ec['input'])
     def draw_ecal_steps(self, d, j):
-        cur = {key: k for k, (name, key) in enumerate(EC_STEPS) if key}.get(j.get('step'), 0)
-        if j.get('tip_at_encoder') is None:
-            cur = min(cur, 1)                           # (the input to home_1 and to the encoder are both 'feed')
-        for k, (name, key) in enumerate(EC_STEPS):
+        if j.get('name') == 'calibration':
+            names, step = CW_STEPS, j.get('step')
+            cur = 0 if step in ('home', 'idle', None) else 1 if not j.get('joints_made') else \
+                2 if j.get('tip_at_encoder') is None else {'fill': 3, 'push': 4}.get(step, 3)
+        else:
+            names = [name for name, key in EC_STEPS]
+            cur = {key: k for k, (name, key) in enumerate(EC_STEPS) if key}.get(j.get('step'), 0)
+            if j.get('tip_at_encoder') is None:
+                cur = min(cur, 1)                       # (the input to home_1 and to the encoder are both 'feed')
+        for k, name in enumerate(names):
             col = (120, 220, 120) if k < cur else ((250, 200, 50) if k == cur else DIM)
             d.text((24, 92 + 28 * k), 'ok' if k < cur else ('>' if k == cur else ''), font=self.f_small, fill=col)
             d.text((70, 92 + 28 * k), name, font=self.f_small, fill=col)
         if j.get('encoder') is not None:
             d.text((560, 92), 'encoder', font=self.f_small, fill=DIM)
             d.text((560, 116), '%.1f mm' % (j['encoder'],), font=self.f_mid, fill=FG)
+    def draw_cal_run(self, d, j):
+        # a calibration after the filament is at the nozzle: scale step, cut-off. No print: no plan, no splices left
+        st, e, run = j.get('state'), j.get('e'), j.get('cal_run') or {}
+        link = j.get('name') == 'calibration'
+        rows = []
+        if st in ('running', 'paused') and link:
+            d.text((24, 90), '7  Measuring the scale', font=self.f_mid, fill=FG)
+            mx = run.get('scale_max')
+            if e is not None:
+                d.text((24, 126), 'extruded %.0f mm%s' % (e, ' (at most %.0f)' % (mx,) if mx else ''),
+                       font=self.f_small, fill=DIM)
+                if mx:
+                    d.rectangle((24, 156, 410, 178), outline=(90, 90, 100))
+                    d.rectangle((25, 157, 25 + 384 * max(0., min(1., e / mx)), 177), fill=ACC)
+            used = [r[0] for r in (j.get('ref_events') or []) if r[2]]
+            if run.get('scale_refs'):
+                rows.append('%d references (%d) over %.0f mm (%.0f)' % (
+                    len(used), run['scale_refs'], max(used) - min(used) if used else 0., run.get('scale_span') or 0.))
+        else:
+            stopped = st in ('aborted', 'error')
+            ask = st == 'unloading' and j.get('step') == 'unclamp'
+            title = 'Unclamp the tube' if ask else 'Cutting off'
+            d.text((24, 90), 'Calibration stopped' if stopped else ('8  ' if link else '') + title,
+                   font=self.f_mid, fill=FG)
+            msg = '' if stopped else 'at the P3, then confirm below' if ask else j.get('message') or j.get('step') or ''
+            d.text((24, 126), msg[:38], font=self.f_small, fill=DIM)
+            if st == 'unloading' and self.nozzle_hot():
+                d.text((24, 156), 'then the printer retracts and cools',
+                       font=self.f_small, fill=(250, 200, 50))
+        fit = j.get('fit')
+        if link and fit:
+            rows.append('scale %.4f (+-%.1f mm)' % (j.get('scale', 1.), fit['residual']))
+        r = j.get('ext_cal') or {}
+        if run.get('tube'):
+            rows.append('saved: tube %.1f, hotend %.1f mm' % (run['tube'], run['hotend']))
+        elif r.get('state') == 'saved':
+            rows.append('saved: tube %.1f, hotend %.1f mm' % (r['to_extruder'], r['path'] - r['to_extruder']))
+        elif r.get('state') == 'discarded':
+            rows.append('discarded: nothing changed')
+        y = 190
+        for t in rows:
+            d.text((24, y), t, font=self.f_small, fill=(120, 220, 120) if t.startswith('saved') else DIM); y += 28
+        warn = [w for k, w in (j.get('warnings') or {}).items() if k != 'load']     # (load: about a print's plan)
+        for t, col in [(w, (240, 140, 0)) for w in warn[:1]] + ([(j['error'], (240, 110, 110))] if j.get('error') else []):
+            if y < JOB_LEFT[1] - 26:
+                d.text((24, y), t[:38], font=self.f_small, fill=col); y += 26
     def draw_ecal_result(self, d, j, r):
         d.text((24, 88), '7  Result', font=self.f_mid, fill=FG)
         has = r.get('old_to_extruder') is not None and r.get('old_path') is not None
@@ -2241,7 +2296,7 @@ class Screen:
             d.text((500, y), 'before: %.1f (%+.1f)' % (old, v - old) if has else 'not measured before',
                    font=self.f_small, fill=DIM)
         msg = 'sent to the printer, waiting for its answer' if j.get('requests') else \
-            'after it the P3 cuts off and the printer purges 160 mm'
+            'after it: unclamp the tube, then the printer retracts and cools down'
         d.text((24, 256), msg, font=self.f_small, fill=(250, 200, 50))
         self.button(d, JOB_LEFT, 'Save', (40, 140, 70))
         self.button(d, LW_DONE, 'Discard', (70, 70, 80))
@@ -2659,31 +2714,7 @@ class Screen:
             d.line((lx, ly, lx + 14, ly), fill=c, width=3)
             d.text((lx + 18, ly - 12), txt, font=self.f_small, fill=c)
             lx += 18 + d.textlength(txt, font=self.f_small) + 14
-    def draw_job(self, d):
-        j = self.job()
-        st = j.get('state', '')
-        d.text((24, 12), 'Print job', font=self.f_big, fill=FG)
-        scol = {'running': (120, 220, 120), 'paused': (250, 200, 50), 'error': (240, 110, 110),
-                'aborted': (240, 110, 110)}.get(st, (120, 170, 255))
-        d.text((250, 26), st + (' - %s' % j['name'] if j.get('name') else ''), font=self.f_mid, fill=scol)
-        self.button(d, MENU_BTN, 'Menu')
-        if self.ecal_job() and j.get('state') == 'preparing' and not self.heat_ask():
-            self.draw_ecal_steps(d, j)
-            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
-            tw = d.textlength('STOP', font=self.f_big)
-            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
-            self.draw_bar(d)
-            return
-        if self.heat_ask() or self.load_wizard():
-            if self.heat_ask():
-                self.draw_heat_ask(d, j)
-            else:
-                self.draw_wizard(d, j)
-            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
-            tw = d.textlength('STOP', font=self.f_big)
-            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
-            self.draw_bar(d)
-            return
+    def draw_print(self, d, j, st):
         mats = j.get('materials') or {}
         cur = j.get('input')
         y = 90
@@ -2731,25 +2762,60 @@ class Screen:
         if j.get('splicing'):
             d.text((24, y), 'splicing: %s' % (j.get('splice_step') or ''), font=self.f_small, fill=(250, 200, 50)); y += 28
         for w in list((j.get('warnings') or {}).values())[:2]:
-            d.text((24, y), w[:44], font=self.f_small, fill=(240, 140, 0)); y += 26
+            d.text((24, y), w[:36], font=self.f_small, fill=(240, 140, 0)); y += 26
         if j.get('error') and y < JOB_LEFT[1] - 26:
             d.text((24, y), j['error'][:44], font=self.f_small, fill=(240, 110, 110)); y += 26
-        self.job_plot(d, j)
+    def draw_job(self, d):
+        j = self.job()
+        st = j.get('state', '')
+        d.text((24, 12), 'Print job', font=self.f_big, fill=FG)
+        scol = {'running': (120, 220, 120), 'paused': (250, 200, 50), 'error': (240, 110, 110),
+                'aborted': (240, 110, 110)}.get(st, (120, 170, 255))
+        d.text((250, 26), st + (' - %s' % j['name'] if j.get('name') else ''), font=self.f_mid, fill=scol)
+        self.button(d, MENU_BTN, 'Menu')
+        if self.lw_is_cal(j) and j.get('state') == 'preparing' and not self.heat_ask():
+            self.draw_ecal_steps(d, j)
+            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
+            tw = d.textlength('STOP', font=self.f_big)
+            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
+            self.draw_bar(d)
+            return
+        if self.heat_ask() or self.load_wizard():
+            if self.heat_ask():
+                self.draw_heat_ask(d, j)
+            else:
+                self.draw_wizard(d, j)
+            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
+            tw = d.textlength('STOP', font=self.f_big)
+            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
+            self.draw_bar(d)
+            return
+        if self.lw_is_cal(j):
+            self.draw_cal_run(d, j)
+        else:
+            self.draw_print(d, j, st)
+        # after a stop: why a button was refused, on a line of its own above the buttons (instead of the plot)
+        refused = self.message if st in ('ended', 'aborted', 'error') and not self.message.endswith(': done') else ''
+        if refused:
+            d.text((24, JOB_LEFT[1] - 28), refused[:72], font=self.f_small, fill=(250, 200, 50))
+        elif j.get('name') != 'extruder_cal':
+            self.job_plot(d, j)
         if st == 'unloading' and j.get('step') == 'unclamp':
-            d.text((24, JOB_LEFT[1] - 30), 'unclamp the filament tube at the P3, then:', font=self.f_small,
+            d.text((24, JOB_LEFT[1] - 30), 'unclamp the tube at the P3, then:', font=self.f_small,
                    fill=(250, 200, 50))
             self.button(d, JOB_LEFT, 'Tube unclamped: push out')
         if st in JOB_ACTIVE:
             d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
             tw = d.textlength('STOP', font=self.f_big)
             d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
-            d.text((24, H - BAR - 32), 'STOP or an input button stops the job', font=self.f_small, fill=DIM)
+            if j.get('step') != 'unclamp':
+                d.text((24, H - BAR - 32), 'STOP or an input button stops the job', font=self.f_small, fill=DIM)
         elif st == 'ended':
             self.button(d, JOB_LEFT, 'Cut off')
         elif st in ('aborted', 'error'):
             self.button(d, JOB_LEFT, 'Cut off anyway', (150, 90, 30))
             self.button(d, JOB_RIGHT, 'Reset (path clear)', (90, 90, 100))
-        if self.message and st not in JOB_ACTIVE:
+        if self.message and st not in JOB_ACTIVE and st not in ('ended', 'aborted', 'error'):
             d.text((24, H - BAR - 32), self.message[:72], font=self.f_small, fill=DIM)
         self.draw_bar(d)
     def path_full(self):

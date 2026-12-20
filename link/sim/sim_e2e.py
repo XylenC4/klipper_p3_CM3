@@ -375,6 +375,8 @@ def calibrate(store, a_true=1.01, step=5., late=3., screen=False):
         push, feed, seen = HOST.core.cmd_push, HOST.core.cmd_feed, HOST.core.cmd_color_seen
     def cal_user(t):
         c = HOST.core
+        if job.step == 'unclamp' and not job.push_ok and not PR.busy():
+            job.cmd_JOB_PUSH_OUT(G())                              # the tube is unclamped
         if c.state != 'cal_wait' or job.requests or (c._job().get('requests')):
             return
         if screen and user['stage'] == 'push' and not job.push_extra and job.step != 'push':

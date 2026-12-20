@@ -55,9 +55,10 @@ DEFAULTS = {
     # calibration: the user enters the length extruder -> nozzle, the printer extrudes by itself to cal_margin mm
     # before the point where the colour change is expected; the screen shows that point +- cal_margin
     'cal_margin': 10., 'cal_hotend': 140.,      # mm; cal_hotend: first suggestion for the length
-    # end of the calibration (nozzle hot, over the purge spot): the printer purges this slowly while the P3 cuts
-    # and pushes the cut piece out of its drive (the buffer never fills up)
-    'cutoff_purge': 160., 'cutoff_purge_speed': 3.,
+    # end of a calibration: the P3 cuts off and asks to unclamp the tube; confirmed, the printer extrudes
+    # cal_unload_extrude mm, retracts the filament cal_unload_extra mm behind the extruder gears (mm/s) and the
+    # nozzle is switched off
+    'cal_unload_extrude': 5., 'cal_unload_extra': 20., 'cal_unload_speed': 20.,
     # calibration, scale step: the printer extrudes slowly while the P3 takes buffer_min references (no splice
     # follows, so the buffer may run empty); stops after cal_scale_refs references spanning cal_scale_span mm of
     # E (a short span: 0.1 mm on a reference is 0.05 % of scale over 200 mm) or cal_scale_max mm
@@ -460,6 +461,9 @@ class Core:
                 r('prompt_text The input is parked. The cut piece is still in the P3 and the printer holds the'
                   ' filament: unclamp the filament tube at the P3, then confirm: the P3 pushes the piece out'
                   ' completely.')
+                if self.state == 'cal_finish':
+                    r('prompt_text After that the printer retracts the filament behind the extruder and switches the'
+                      ' nozzle off.')
                 r('prompt_footer_button Tube unclamped: push out|SPLICER_PUSH|primary')
                 r('prompt_show')
         else:
@@ -813,6 +817,7 @@ class Core:
             if path <= self.cal['to_extruder']:
                 raise RuntimeError("nozzle %.0f mm not past the extruder %.0f mm" % (path, self.cal['to_extruder']))
             self.cal['result'] = (round(self.cal['to_extruder'], 1), round(path, 1))
+            self.cal['hotend'] = path - self.cal['to_extruder']
             line = 'JOB_CAL TO_EXTRUDER=%.1f PATH=%.1f' % self.cal['result']
             if self.calibrated():
                 line += ' OLD_TO_EXTRUDER=%.1f OLD_PATH=%.1f' % (self.store['to_extruder'], self.store['path'])
@@ -827,6 +832,7 @@ class Core:
             raise RuntimeError("SPLICER_COLOR_SEEN: nozzle %.0f mm not past the extruder %.0f mm"
                                % (path, self.cal['to_extruder']))
         self.store['path'] = round(path, 1)
+        self.cal['hotend'] = path - self.cal['to_extruder']
         self.store['to_extruder'] = round(self.cal['to_extruder'], 1)
         self.store['path_cal_id'] = self.cal['path_cal_id']
         if self.cal.get('expect') and abs(path - self.cal['expect']) > self.cfg['cal_margin']:
@@ -834,6 +840,9 @@ class Core:
                       ' nozzle %.0f mm): check that length if it is not right' % (
                           path - self.cal['expect'], path - self.cal['to_extruder']))
         self._p3('JOB_LOADED PATH=%.2f' % (path,))
+        self._p3('JOB_CAL SCALE_MAX=%.0f SCALE_SPAN=%.0f SCALE_REFS=%d TUBE=%.1f HOTEND=%.1f' % (
+            self.cfg['cal_scale_max'], self.cfg['cal_scale_span'], self.cfg['cal_scale_refs'],
+            self.store['to_extruder'], self.store['path'] - self.store['to_extruder']))
         self.cal['e0'] = self.pr.get('live_e', 0.)
         self.cal['e'] = 0.
         self.last_sync = -1e9
@@ -1299,20 +1308,35 @@ class Core:
             return
         if self._job().get('state') == 'ended' and not self.unload_sent:
             self.unload_sent = True
-            tgt = self.pr.get('target')
-            if tgt is not None and tgt < (self.pr.get('min_extrude') or 170.):
-                # the nozzle was switched off meanwhile: no purge, the P3 asks to unclamp the tube
-                self._p3('JOB_CUTOFF')
-                return
-            p, v = self.cfg['cutoff_purge'], self.cfg['cutoff_purge_speed']
-            self._p3('JOB_CUTOFF WAIT=%.0f' % (p / v + 30.,))
-            self._save_state()
-            self._printer('G1 E%.2f F%d' % (p, round(60. * v)))
-            self._restore_state()
-            self.max_e += p
+            self._p3('JOB_CUTOFF UNCLAMP=1')
         elif self.unload_sent and self._job().get('state') == 'idle':
-            self.state = 'done'
-            self._msg('P3 calibration done: pull the rest of the filament out at the printer')
+            if 'unload_at' not in self.cal:
+                self.cal['unload_at'] = now
+                self._cal_unload()
+            elif now - self.cal['unload_at'] >= 2.:
+                self.state = 'done'
+                self._msg('P3 calibration done')
+    def _cal_unload(self):
+        # only with the tube unclamped (confirmed by the user): the filament needs room behind the extruder
+        tgt = self.pr.get('target')
+        if not self._job().get('unclamped'):
+            self._msg('P3 calibration: the tube was not confirmed as unclamped: no retraction, pull the filament out'
+                      ' at the printer')
+        elif tgt is not None and tgt < (self.pr.get('min_extrude') or 170.):
+            self._msg('P3 calibration: the nozzle is off, no retraction: heat it and pull the filament out at the'
+                      ' printer')
+        else:
+            back = (self.cal['hotend'] + self.cfg['cal_unload_extra']) / min(1.2, max(0.8, self.store.get('scale') or 1.))
+            self._save_state()
+            self._printer('G1 E%.2f F%d' % (self.cfg['cal_unload_extrude'], 300))
+            while back > 0.01:
+                step = min(50., back)
+                self._printer('G1 E%.2f F%d' % (-step, round(60. * self.cfg['cal_unload_speed'])))
+                back -= step
+            self._restore_state()
+            self._msg('P3 calibration: the filament is retracted behind the extruder: pull it out of the tube, then'
+                      ' clamp the tube again')
+        self._printer('M104 S0')
     def status(self):
         return {'state': self.state, 'calibrated': self.calibrated(), 'path': self.store.get('path'),
                 'cal_missing': self.cal_missing(),

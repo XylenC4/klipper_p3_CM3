@@ -170,7 +170,11 @@ Only the two lengths (tube or hotend changed): Menu -> *Extruder calibration*, w
 splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 4 to 6
 as above, with the filament tip itself at the gears and at the nozzle. The result (tube: P3 encoder ->
 extruder; hotend: extruder -> nozzle) is shown next to the stored values and kept only with *Save*; the scale
-stays. Then the P3 cuts off and the printer purges 160 mm.
+stays.
+Both calibrations end the same way: the P3 cuts off and asks to **unclamp the tube** at the P3 (screen or printer
+dialog). Confirmed, it pushes the cut piece out; the printer extrudes 5 mm (`cal_unload_extrude`), retracts the
+filament to 20 mm (`cal_unload_extra`) behind the extruder gears and switches the nozzle off. Not confirmed: no
+retraction, only the nozzle off.
 **Before a print** the link checks both calibrations and cancels the print with a red message if one is missing:
 a path calibration that ran to its end and was applied, and link lengths measured since then. Applying another
 path calibration gives the P3 a new `path_cal_id` ([p3_inputs], SAVE_CONFIG); the link then drops its stored
@@ -204,8 +208,8 @@ back), `SPLICER_COLOR_SEEN`.
   the buffer has room; after the print it is idle and the rest is pulled out at the printer. How far past the
   plan: with a calibration the host sends `END_OUT` = gears → nozzle (path − to_extruder) + `end_margin` (50 mm),
   so the extruder still grips the tail when the print ends (a direct drive with 143 mm gears → nozzle lost the
-  last ~40 mm with the P3's fixed 100 mm); without one the P3's own `end_out` (100 mm). After a calibration (no last cut, the scale step runs past its plan) the printer purges 160 mm
-  slowly while the P3 cuts and pushes the piece out. After a cancel `SPLICER_UNLOAD` cuts at once
+  last ~40 mm with the P3's fixed 100 mm); without one the P3's own `end_out` (100 mm). A calibration has no last cut (the scale
+  step runs past its plan): the P3 cuts after it, see there. After a cancel `SPLICER_UNLOAD` cuts at once
   (`JOB_CUTOFF`); with the printer standing the piece stays in the P3's drive and follows when the rest is
   pulled out at the printer (the input is then parked by the next job's homing).
 

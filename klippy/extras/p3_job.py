@@ -203,9 +203,11 @@ class P3Job:
         self.gripped = False            # loading: the printer's extruder holds the tip (refill from now on)
         self.load_out_job = self.load_out
         self.end_out_job = self.end_out
+        self.unclamped = False          # the user confirmed the tube as unclamped (JOB_PUSH_OUT)
         self.stored_cal = None
         self.ext_cal = None             # extruder calibration measured by the printer host (JOB_CAL)
         self.cal_expect = None          # calibration: where the colour change is expected (JOB_CAL EXPECT=)
+        self.cal_run = None             # calibration: what the scale step needs, the lengths saved (JOB_CAL SCALE_MAX=)
         self.cal_hotend = None          # calibration: suggested length extruder -> nozzle
         self.shift = 0.
     # stop request from the screen while the job moves something
@@ -1229,7 +1231,8 @@ class P3Job:
     cmd_JOB_CAL_help = "Extruder calibration result from the printer host, for the screen: JOB_CAL TO_EXTRUDER=<mm>" \
                        " PATH=<mm> [OLD_TO_EXTRUDER=<mm> OLD_PATH=<mm>] (waits for save / discard) |" \
                        " JOB_CAL STATE=saved|discarded | JOB_CAL EXPECT=<mm encoder -> nozzle> MARGIN=<mm>" \
-                       " AUTO=0|1 (where the colour change is expected; AUTO=1: the printer extrudes by itself)"
+                       " AUTO=0|1 (where the colour change is expected; AUTO=1: the printer extrudes by itself) |" \
+                       " JOB_CAL SCALE_MAX= SCALE_SPAN= SCALE_REFS= TUBE= HOTEND= (scale step, lengths saved)"
     def cmd_JOB_CAL(self, gcmd):
         st = gcmd.get('STATE', '')
         if st:
@@ -1241,6 +1244,10 @@ class P3Job:
         if ex is not None:
             self.cal_expect = {'path': ex, 'margin': gcmd.get_float('MARGIN', 10., minval=0., maxval=100.),
                                'auto': bool(gcmd.get_int('AUTO', 0))}
+            return
+        if gcmd.get_float('SCALE_MAX', None) is not None:
+            self.cal_run = {k.lower(): gcmd.get_float(k, 0., minval=0., maxval=9000.)
+                            for k in ('SCALE_MAX', 'SCALE_SPAN', 'SCALE_REFS', 'TUBE', 'HOTEND')}
             return
         te = gcmd.get_float('TO_EXTRUDER', minval=0., maxval=5000.)
         pa = gcmd.get_float('PATH', minval=te, maxval=5000.)
@@ -1327,7 +1334,7 @@ class P3Job:
     cmd_JOB_CUTOFF_help = "End of the print without retraction: cut the string at the P3, push the cut" \
                           " piece's tail to the outgoing gear, park the input; the rest stays in the printer and" \
                           " is pulled out there: JOB_CUTOFF [FORCE=0] [WAIT=<s>: the printer extrudes meanwhile," \
-                          " the piece goes out as it makes room]"
+                          " the piece goes out as it makes room] [UNCLAMP=1: always ask to unclamp the tube first]"
     def cmd_JOB_CUTOFF(self, gcmd):
         if self.task_running or self.state not in ('ended', 'aborted', 'error'):
             raise gcmd.error("JOB_CUTOFF: job %s%s" % (self.state, ' (busy)' if self.task_running else ''))
@@ -1339,11 +1346,14 @@ class P3Job:
         wait = gcmd.get_float('WAIT', 0., minval=0., maxval=600.)
         self.error = ''
         self.inp.lock = "the job is cutting off"
-        self._start_task(lambda: self._cutoff(wait))
+        self.unclamped = False
+        ask = bool(gcmd.get_int('UNCLAMP', 0, minval=0, maxval=1))
+        self._start_task(lambda: self._cutoff(wait, ask))
         gcmd.respond_info("JOB: cutting off")
-    def _cutoff(self, wait=0.):
+    def _cutoff(self, wait=0., ask=False):
         # after the job (cancel / error, or a job ended before the last cut): cut now, push the piece out as
-        # far as the buffer has room (the printer stands); the rest is pulled out at the printer
+        # far as the buffer has room (the printer stands); the rest is pulled out at the printer. ask: always with
+        # the tube unclamped (the printer retracts after it)
         inp, sp = self.inp, self.sp
         if self.end_cut is None:
             self.state = 'unloading'
@@ -1357,14 +1367,14 @@ class P3Job:
             self.end_cut = 'push'
         self.state = 'unloading'
         until = self.reactor.monotonic() + wait
-        while self.end_cut == 'push':
+        while self.end_cut == 'push' and not ask:
             self._check_stop()
             if not self._end_push_step(stand=True):
                 if self.reactor.monotonic() >= until:
                     break
                 self._set('end', 'waiting for the printer to make room (%.0f mm to push)' % (self.end_left,))
                 self._sleep(0.3)
-        if self.end_cut != 'done':
+        if self.end_cut != 'done' or ask:
             # no room left: the piece stays in the P3 (motors off, the printer side pulls it through). The cut
             # input is not spliced to it: home it from the cut position and retract it to its park position
             # (home_1 still sees the piece, so no home_1 check)
@@ -1392,6 +1402,7 @@ class P3Job:
                 return
             self._sleep(0.3)
         self.push_ok = False
+        self.unclamped = True
         self._motors(True)
         inp.busy = self.cur + 1
         d = self.end_left + self.push_out_extra
@@ -1655,6 +1666,7 @@ class P3Job:
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
             'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
             'ext_cal': self.ext_cal, 'cal_expect': self.cal_expect, 'cal_hotend': self.cal_hotend,
+            'cal_run': self.cal_run, 'unclamped': self.unclamped,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
