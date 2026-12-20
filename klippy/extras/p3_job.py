@@ -114,6 +114,13 @@ class P3Job:
         # +-0.15 %); with short segments a third one can take half the print (calibrations wait for a gap)
         self.fit_two_span = config.getfloat('fit_two_span', 500., above=0.)
         self.outlier = config.getfloat('outlier', 5., above=0.)
+        # speed of the printer (status rate_limit, string mm/s; the host sets the speed factor): while the P3 splices the
+        # buffer may go down to buffer_min + buffer_threshold, not further; nothing is slowed down before the cut until
+        # slow_lead s ahead (the printer reacts late: moves already planned). Buffer calibration: calibration_rate from
+        # shortly before buffer_min on, full speed until then
+        self.buffer_threshold = config.getfloat('buffer_threshold', 5., minval=0.)
+        self.slow_lead = config.getfloat('slow_lead', 4., minval=0.)
+        self.cal_rate = config.getfloat('calibration_rate', 1.5, above=0.)
         self.cal_sensor = config.getchoice('calibration_sensor', {'min': 'min', 'max': 'max'}, 'min')
         self.cal_interval = config.getfloat('calibration_interval', 300., above=0.)
         self.cal_clearance = config.getfloat('calibration_clearance', 100., minval=0.)
@@ -201,6 +208,11 @@ class P3Job:
         self.starved = False
         self.splice_times = []
         self.splice_started = None
+        self.splice_marks = []          # last splices: s from the start to (piece cut, post-splice moves, end)
+        self.feed_run = None            # (start, mm, mm/s) of the feed that runs now
+        self.splice_cut_at = None       # this splice: the piece is cut, its push runs
+        self.slow_for = None            # latch: slowed down for the cut of this joint
+        self.cal_draining = self.cal_slow = False
         self.splices = 0
         self.tip_at_encoder = None
         self.enc_zeroed = False         # the encoder is zeroed once, before the tip reaches it
@@ -238,6 +250,69 @@ class P3Job:
         if self.cal_sensor == 'max':
             return self._buf_max()
         return self._buf_max() - self.full_margin
+    def _splice_limit(self, level, t, pushed, reserve=None):
+        # string mm/s the printer may take so that the buffer stays above buffer_min + buffer_threshold through a
+        # splice: t s after its start, pushed mm of it in the buffer. The buffer is lowest just before each push (the
+        # cut piece, the post-splice moves) and at the end, until the refill runs
+        sp = self.sp
+        if self.splice_marks:
+            cut, moves, end = (max(m[k] for m in self.splice_marks) for k in range(3))
+        else:
+            end = self.splice_time_default; cut, moves = 10., end - 14.
+        floor = self._buf_min() + (self.buffer_threshold if reserve is None else reserve)
+        piece = max(0., sp.splice_at - self._geo('cutter_blade', -20.6) - sp.kerf / 2.)
+        step = sp.status.get('step', '') if self.splice_started is not None else ''
+        points = [(end + 1.5, self._splice_push())]
+        if step not in ('moves', 'cool'):
+            points.append((moves, piece))
+            if self.splice_started is None or self.splice_cut_at is None:
+                points.append((cut, 0.))
+        return max(0., min((level + max(0., push - pushed) - floor) / max(2., at - t) for at, push in points))
+    def _rate_pause(self, now):
+        # the buffer is about to run empty in a splice: the printer has to wait
+        return (self.loaded and self.state == 'running' and self.ref is not None and self.splice_started is not None
+                and self._splice_limit(self._level(), now - self.splice_started, self.sp.head - self.splice_head0,
+                                       0.3 * self.buffer_threshold) < 0.3)
+    def _rate_limit(self, now):
+        # None: no limit (a value above what the printer takes: none either)
+        if not self.loaded or self.state != 'running' or self.ref is None:
+            return None
+        level = self._level()
+        if self.splice_started is not None:
+            return self._splice_limit(level, now - self.splice_started, self.sp.head - self.splice_head0)
+        lead = self.slow_lead * max(self._cal_rate(), 1.)      # (its recent peak: after a slow splice the rate rises)
+        if self.cal_draining:
+            if level <= self._buf_min() + self.buffer_threshold + lead:
+                self.cal_slow = True
+            return self.cal_rate if self.cal_slow else None
+        if self.feed_run is not None:
+            # refill: not faster than it fills while the buffer is low (the drive counts a move only once it is done)
+            t0, dist, v = self.feed_run
+            level += min(dist, v * max(0., now - t0 - 0.7))
+            lim = 0.9 * v + (level - self._buf_min() - self.buffer_threshold) / 10.
+            nj = self._next_joint()
+            if nj is not None:
+                # this feed ends at the next cut: the level the splice starts with has to be there then
+                rest = max(0., dist - v * max(0., now - t0 - 0.7))
+                R = nj[0] - self._blade_c()
+                if R - dist < self.refill_margin:
+                    at_cut = self._fill_target() - self._splice_push()
+                    lim = min(lim, (level + rest + max(0., R - dist) - at_cut) / max(1., rest / v))
+            return max(0.5, lim)
+        nj = self._next_joint()
+        if nj is None or self.end_cut is not None:
+            return None
+        # waiting for room before the cut: the printer empties the buffer at full speed, slower only just before it
+        at_cut = self._fill_target() - self._splice_push()
+        R = max(0., nj[0] - self._blade_c())
+        if R > self._fill_target() - level + 0.5:
+            return None                                 # refills first
+        if level + R - at_cut <= lead:
+            self.slow_for = self.joints_made
+        if self.slow_for == self.joints_made:
+            return self._splice_limit(at_cut, 0., 0.)
+        # (small refills meanwhile: the buffer may be low already)
+        return max(0.5, (level - self._buf_min() - self.buffer_threshold) / 1.5)
     def _splice_push(self):
         # how far a splice pushes the cut piece into the buffer: align (tail -> splice_at) + the post-splice moves
         sp = self.sp
@@ -411,7 +486,11 @@ class P3Job:
         if dist <= 1e-3:
             return 0., None
         self.inp.busy = self.cur + 1
-        return self.sp._sync(dist, speed, cond)
+        self.feed_run = (self.reactor.monotonic(), dist, speed)
+        try:
+            return self.sp._sync(dist, speed, cond)
+        finally:
+            self.feed_run = None
     def _max_event(self, head0, at, seen, moved=None):
         # buffer_max rose at head0 + at: new level reference, and a calibration point if the print runs.
         # Seen only after the move ended (at == moved): the edge was somewhere in the deceleration, not
@@ -499,6 +578,11 @@ class P3Job:
         n = len([x for x in self.events if x['used']])
         return self.cal_interval if n >= self.fit_min_events else self.cal_interval / 3.
     def _calibrate_min(self):
+        try:
+            self._drain_to_min()
+        finally:
+            self.cal_draining = False
+    def _drain_to_min(self):
         inp, sp = self.inp, self.sp
         btn = inp.btn_buffer_min
         self.cal_skipped = ''
@@ -506,12 +590,14 @@ class P3Job:
         self.calibrating = True
         inp.busy = 0
         self._set('calibrate', 'buffer calibration: the printer empties the buffer')
+        self.cal_slow = False
         t0 = self.reactor.monotonic()
         if self._pressed(btn):
             # already empty (no edge): level reference only
             self.ref = {'level': self._buf_min(), 'head': sp.head, 'enc': self._enc()}
             self.cal_retry_e = (self.last_e or 0.) + 50.
             return
+        self.cal_draining = True
         while True:
             self._check_stop()
             now = self.reactor.monotonic()
@@ -1000,7 +1086,8 @@ class P3Job:
                     if self.cal_sensor == 'max':
                         slow = self.approach_speed
                     else:
-                        slow = min(self._refill_v(), self.approach_speed + max(0., self.rate))
+                        # (its recent peak: right after a splice it is still slow. lim ends at the fill level)
+                        slow = min(self._refill_v(), self.approach_speed + max(0., self._cal_rate()))
                     m2, a2 = self._feed(lim - moved, slow, cond)
                     if a2 is not None:
                         at = moved + a2
@@ -1048,6 +1135,7 @@ class P3Job:
         self._set('cut', 'joint %d: input %d -> %d' % (k, a + 1, b + 1))
         inp.busy = a + 1
         tail, trig = sp._cut(a)
+        self.splice_cut_at = self.reactor.monotonic()
         c = sp.head - tail
         sp._align_and_park(a, tail, trig)
         self._set('splice', 'joint %d: input %d -> %d (%s: %.1f s, %.1f mm, %.1f s)'
@@ -1059,6 +1147,9 @@ class P3Job:
         self.splices += 1
         took = self.reactor.monotonic() - self.splice_started
         self.splice_times = (self.splice_times + [round(took, 1)])[-10:]
+        moves = cool + sum(d / v for v, d, f in sp.moves) + 1.
+        self.splice_marks = (self.splice_marks + [(self.splice_cut_at - self.splice_started, took - moves, took)])[-5:]
+        self.splice_cut_at = None
         self.splice_started = None
         if self.usage is not None:
             self.usage.add_splice()
@@ -1710,6 +1801,7 @@ class P3Job:
                 usable = max(usable, cap['buffer_usable'])
             elif self._end_room(level) is not None:
                 usable = max(usable, cap['buffer_usable'])      # plan end: no splice, refills when needed
+        limit = self._rate_limit(eventtime) if self.inp.encoder is not None else None
         margin = None
         if usable is not None:
             if self.rate > 0.05:
@@ -1736,6 +1828,8 @@ class P3Job:
             'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
             'ext_cal': self.ext_cal, 'cal_expect': self.cal_expect, 'cal_hotend': self.cal_hotend,
             'cut_hold': self.cut_hold, 'cal_run': self.cal_run, 'unclamped': self.unclamped,
+            'rate_limit': None if limit is None else round(limit, 2),
+            'rate_pause': self.inp.encoder is not None and self._rate_pause(eventtime),
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,

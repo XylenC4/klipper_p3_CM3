@@ -31,6 +31,7 @@ assert c._margin(4.) > 1e8 and abs(c._margin(20.) - 60. / (20. - 13.5)) < 1e-6
 c.on_p3_status(dict(job, busy_s=10., splicing=True), 1.)
 assert abs(c._margin(4.) - (60. / 4. - 10.)) < 1e-6
 print('  margin: unlimited between splices, buffer / rate - busy while splicing')
+c.on_p3_status(dict(job, busy_s=10., splicing=True, rate_limit=1.5, scale=1.), 1.)
 # speed limit while splicing, the file resets it with M220 S100: the host sends its own again
 c.on_printer_status({'live_e': 400., 'cmd_e': 400., 'speed_factor': 1., 'busy': True})
 c.out_printer.clear(); c.tick(2.)

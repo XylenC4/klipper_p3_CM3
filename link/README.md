@@ -103,7 +103,7 @@ port: 80
   next cut covers a full refill (min → max) at the printer's **peak rate of the last minute** (a purge tower
   after slow perimeters) plus `calibration_clearance`; this is re-checked while the buffer drains and the
   calibration is cancelled (refill at once) when it no longer holds. While it runs the P3 reports the
-  buffer as full to the printer (no slow-down for a calibration it can recover from).
+  buffer as full to the printer (slower only just before the sensor).
 - Prints with many short segments leave no room for MIN calibrations: the scale then comes from the
   **first start calibration** (the printer extrudes slowly while the P3 takes MIN references, no splice
   follows) and from earlier prints (stored by the host, `JOB_START SCALE=`).
@@ -121,15 +121,18 @@ port: 80
 - **Feed rate is limited to the P3's configured capabilities.** Klipper cannot cap the E rate of print moves
   directly, so the plugin sets `M220` ahead of time from the parsed E rate.
 - Before the print: warning for segments too short / too fast, with the speed factor they would need.
-- **Margin** (seconds the printer can go on): while the P3 splices its drive stands, so the margin is
-  usable buffer / printer rate − splice time left. Between splices the P3 refills at its feed speed (15 mm/s,
-  far above a print's filament rate): no limit then. (A margin over the whole print slowed it down for nothing:
-  94 mm of buffer last only 27 s at 3.5 mm/s.)
+- **Speed while the P3 splices:** the drive stands, the printer lives on the buffer. The P3 reports the filament rate
+  (`rate_limit`, string mm/s) that brings the buffer down to `buffer_min` + `buffer_threshold` (5 mm, `[p3_job]`) and not
+  further: it knows from its last splices when the cut piece (44 mm) and the post-splice moves (31 mm) are pushed in.
+  The host turns it into `M220` with what the printer really took in the last seconds at 100 %. Before a cut the
+  printer empties the buffer at full speed, slower only from `slow_lead` (4) s ahead. While the buffer is low after a
+  splice: not faster than the refill. MIN calibration: full speed until shortly before the sensor, then
+  `calibration_rate` (1.5 mm/s).
 - **The file's own M220:** slicers reset the speed with `M220 S100` at every tool change (PrusaSlicer's wipe
   tower). A speed factor the host did not send is taken back to the host's own when it is 100 %; any other
   value counts as the user's.
-- **P3 falls behind:** first **slow down** (M220 step by step down to a floor), then **PAUSE** if the margin
-  still runs out. **Resume automatically** once the margin is back (with hysteresis); P3 *errors* need a
+- **P3 falls behind:** the speed goes down to `min_factor` (20 %), then **PAUSE** when the buffer is about to run
+  empty (`rate_pause`). **Resume automatically** once the margin is back (with hysteresis); P3 *errors* need a
   manual resume.
 
 ## 6. P3 side: `p3_job` module (in klipper_p3_CM3)
@@ -200,8 +203,8 @@ back), `SPLICER_COLOR_SEEN`.
 ### Buffer while printing
 - **Never full.** The P3 refills up to `full_margin` (10 mm) below the buffer_max sensor, the last 30 mm
   slowly (the drive runs on about 0.7 s past the sensor). Before a cut it waits until the splice's push
-  (align + post-splice moves, about 75 mm into the buffer) fits under that level: the printer slows down then
-  but is never paused (it has to use filament for the room); during the splice the host may pause it. The
+  (align + post-splice moves, about 75 mm into the buffer) fits under that level: the printer goes on at full speed then
+  and is never paused (it has to use filament for the room); during the splice the host may pause it. The
   level estimate is reset by the sensors (buffer_max pressed: at least 114 mm).
 - Costs throughput: through a splice the printer has about 100 mm (before: up to about 190 mm, overfilling the
   buffer by up to 40 mm when the printer stood). Sim print at 45 mm/s with short segments: 16 pauses instead

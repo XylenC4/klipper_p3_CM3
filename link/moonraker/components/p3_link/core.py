@@ -46,12 +46,7 @@ DEFAULTS = {
     'grab_retries': 2,
     'grab_push': 10.,
     'grab_over': 25.,           # pushes never fill the buffer more than this above full (the tip stands at the gears)
-    'slow_margin': 20.,         # s: below this the speed goes down step by step
-    'pause_margin': 3.,         # s: below this the printer pauses
-    'restore_margin': 60.,      # s: above this (and no splice) the speed goes up again
-    'factor_step': 0.8,
-    'min_factor': 0.4,
-    'rate_safety': 0.9,         # while the P3 splices: printer filament rate <= this x max_rate
+    'min_factor': 0.2,          # lowest speed factor (the P3 asks for a pause when that is too fast)
     'resume_level': 0.8,        # resume after a P3 pause with this share of the usable buffer
     'p3_timeout': 10.,          # s without P3 status: pause
     'anchor_threshold': 1.0,    # mm: tool change position differs more -> JOB_SHIFT
@@ -154,7 +149,8 @@ class Core:
         self.max_e = 0.
         self.last_sync = -1e9
         self.factor = 1.            # our speed factor (dynamic part)
-        self.cap_factor = 1.
+        self.rate_hist = []         # [(t, E, sum of speed factor x s)] of the last 30 s
+        self.sent_hist = []         # [(t, speed factor)] this host sent lately
         self.sent_factor = None
         self.pf_seen = None             # printer speed factor last seen
         self.user_factor = 1.
@@ -1223,6 +1219,20 @@ class Core:
         k = (j.get('segment') or 1) - 1
         rates = self.plan['rates'] if self.plan else []
         return rates[k] if 0 <= k < len(rates) else (rates[-1] if rates else 1.)
+    def _full_rate(self, now, live_e, r_nom, scale):
+        # string mm/s the printer takes at speed factor 100 %: the plan's average for this segment (it knows no
+        # accelerations: 80 % of it) or what it really took lately, the highest of both (purge tower, infill)
+        h = self.rate_hist
+        f = self.pr.get('speed_factor') or 1.
+        h.append((now, live_e, (h[-1][2] + f * (now - h[-1][0])) if h else 0.))
+        while h[0][0] < now - 30.:
+            h.pop(0)
+        r, seen = 0., False
+        for span in (6., 30.):
+            a = next((x for x in h if x[0] >= now - span), h[-1])
+            if now - a[0] >= 0.8 * min(span, 10.) and h[-1][2] - a[2] > 1.:
+                r, seen = max(r, (live_e - a[1]) / (h[-1][2] - a[2])), True
+        return max(0.05, scale * max(r, (0.8 if seen else 1.) * r_nom))
     def _tick_printing(self, now):
         j = self._job()
         live_e = self.pr.get('live_e', 0.)
@@ -1249,38 +1259,38 @@ class Core:
             return
         if self.pr.get('paused'):
             return                                       # paused by the user
-        # speed: capped while the P3 splices, lowered when the margin shrinks
-        max_rate = caps.get('max_rate') or 0.
-        self.cap_factor = min(1., self.cfg['rate_safety'] * max_rate / r_nom) if (j.get('splicing') and max_rate) else 1.
-        cur = self.user_factor * min(self.factor, self.cap_factor)
-        margin = self._margin(r_nom * cur)
-        if now - self.last_adjust >= 2.:
-            if margin < self.cfg['slow_margin'] and self.factor > self.cfg['min_factor']:
-                self.factor = max(self.cfg['min_factor'], self.factor * self.cfg['factor_step'])
-                self.last_adjust = now
-            elif margin > self.cfg['restore_margin'] and not j.get('splicing') and self.factor < 1.:
-                self.factor = min(1., self.factor / self.cfg['factor_step'])
-                self.last_adjust = now
+        # speed: the P3 says how fast the printer may take filament now (rate_limit, string mm/s: while it splices the
+        # buffer goes down to buffer_min + buffer_threshold; None: full speed)
+        lim = j.get('rate_limit')
+        r = self._full_rate(now, live_e, r_nom, j.get('scale') or 1.)
+        want = 1. if lim is None else min(1., lim / r)
+        if (self.factor >= 1.) != (want >= 1.) or want < self.factor - 0.1 or (
+                abs(want - self.factor) > 0.03 and now - self.last_adjust >= 2.):
+            self.factor = want
+            self.last_adjust = now
         # someone else set the speed factor: M220 S100 comes from the file (slicers reset the speed at every tool
         # change, PrusaSlicer's wipe tower): ours again; any other value is the user's
         pf = self.pr.get('speed_factor')
         changed = pf is not None and (self.pf_seen is None or abs(pf - self.pf_seen) > 0.005)
         if pf is not None:
             self.pf_seen = pf
-        if changed and self.sent_factor is not None and abs(pf - self.sent_factor) > 0.02:
+        self.sent_hist = [x for x in self.sent_hist if now - x[0] < 15.]
+        ours = pf is not None and abs(pf - 1.) > 0.005 and any(abs(pf - x[1]) < 0.006 for x in self.sent_hist)
+        # (ours: an earlier one of this host's own that arrives late; the last one is still on its way)
+        if changed and not ours and self.sent_factor is not None and abs(pf - self.sent_factor) > 0.02:
             if abs(pf - 1.) > 0.005:
                 self.user_factor = pf
                 self._msg('P3: speed factor %d %% taken as the user\'s' % (round(100. * pf),))
             self.sent_factor = None
-        f = self.user_factor * min(self.factor, self.cap_factor)
+        f = max(self.cfg['min_factor'], min(self.user_factor, self.factor))
         if self.sent_factor is None or abs(f - self.sent_factor) > 0.02:
             self.sent_factor = f
+            self.sent_hist.append((now, round(f, 2)))
             self._printer('M220 S%d' % (round(100. * f),))
         if j.get('starved'):
             self._pause('the P3 buffer is empty')
-        elif self._margin(r_nom * f) < self.cfg['pause_margin'] and not j.get('cut_wait'):
-            # (cut_wait: the P3 waits for the printer to make room in the buffer before it cuts: slow, not pause)
-            self._pause('the P3 needs time to splice (margin %.0f s)' % (self._margin(r_nom * f),))
+        elif j.get('rate_pause'):
+            self._pause('the P3 needs time to splice')
     def _tick_ending(self, now):
         self._answer_refs(now)
         jst = self._job().get('state')
@@ -1372,7 +1382,7 @@ class Core:
         return {'state': self.state, 'calibrated': self.calibrated(), 'path': self.store.get('path'),
                 'cal_missing': self.cal_missing(),
                 'scale': self.store.get('scale'),
-                'to_extruder': self.store.get('to_extruder'), 'factor': round(min(self.factor, self.cap_factor), 3),
+                'to_extruder': self.store.get('to_extruder'), 'factor': round(self.factor, 3),
                 'paused_by_p3': self.paused_by_p3, 'reason': self.paused_reason, 'warnings': list(self.warnings),
                 'segments': len(self.plan['segments']) if self.plan else 0, 'sent': self.sent,
                 'shift': round(self.shift, 2), 'error': self.error,
