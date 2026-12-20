@@ -2498,7 +2498,7 @@ class Screen:
                     cw['step'] = 'splice'
                     self.message = ''
                     return
-        elif st == 'splice':
+        elif st in ('splice', 'sent'):
             for key, label, y0 in CW_ROWS:
                 if y0 <= y < y0 + 50:
                     if 330 <= x < 410:
@@ -2507,15 +2507,19 @@ class Screen:
                         cw[key] = min(10., cw[key] + 0.5)
                     return
             if inside(CW_NEXT, x, y):
-                self.run('JOB_SPLICE_SETTINGS FROM=%s TO=%s HEAT=%.1f COMPRESSION=%.1f COOLING=%.1f'
-                         % (cw['mat'], cw['mat'], cw['heat'], cw['compression'], cw['cooling']), 'splice settings')
-                # the P3 makes the colour change and feeds the tip just out of its outlet, the rest by hand
-                self.request('ACTION=calibrate A=%d B=%d LOAD_OUT=0 MATERIAL=%s' % (cw['a'], cw['b'], cw['mat']), 'calibration')
+                if self.running or j.get('requests'):
+                    return
+                # the P3 makes the colour change and feeds the tip just out of its outlet, the rest by hand.
+                # One script: run() drops a command while another one is on its way
+                self.run('JOB_SPLICE_SETTINGS FROM=%s TO=%s HEAT=%.1f COMPRESSION=%.1f COOLING=%.1f\n'
+                         'JOB_REQUEST ACTION=calibrate A=%d B=%d LOAD_OUT=0 MATERIAL=%s'
+                         % (cw['mat'], cw['mat'], cw['heat'], cw['compression'], cw['cooling'],
+                            cw['a'], cw['b'], cw['mat']), 'calibration')
                 self.lw_enc = None
-                self.page = 'main'
+                cw['step'] = 'sent'             # the page stays until the job runs: a refusal is shown here
     def draw_calwiz(self, d):
         cw, j = self.cw, self.job()
-        st = cw['step']
+        st = 'splice' if cw['step'] == 'sent' else cw['step']
         d.text((24, 12), 'Printer link calibration', font=self.f_mid, fill=FG)
         self.button(d, MENU_BACK, 'Cancel', (70, 70, 80))
         title = {'mat': '1  Filament type (both inputs)', 'splice': '2  Splice settings %s -> %s' % (cw['mat'], cw['mat'])}[st]
@@ -2795,6 +2799,8 @@ class Screen:
                    else 'input actions are off', font=self.f_small, fill=DIM)
         self.draw_bar(d)
     def draw(self):
+        if self.page == 'calwiz' and self.cw['step'] == 'sent' and self.job().get('state') in JOB_ACTIVE:
+            self.cw['step'], self.page = 'splice', 'main'       # the calibration runs: its pages are on the job page
         im = self.Image.new('RGB', (W, H), BG)
         d = self.ImageDraw.Draw(im)
         {'main': self.draw_main, 'menu': self.draw_menu, 'cal': self.draw_cal,
