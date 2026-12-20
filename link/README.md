@@ -293,11 +293,34 @@ First start: `SPLICER_CALIBRATE A=1 B=2` (see 7; with a cold nozzle Mainsail ask
 PETG / ABS, `variable_temps`) or give `TEMP=210`: it heats while the P3 prepares; room for 300–900 mm of purged filament). The
 calibration (offsets, scale) is kept in Moonraker's database (namespace `p3_link`).
 
+### Purge tower: constant speed and own temperature (optional)
+
+`tools/install.sh` also links the Klipper module `p3_tower`. Switch it on in `printer.cfg`, then restart Klipper:
+
+```ini
+[p3_tower]
+#enabled: True
+speed: 140              # mm/s of every extruding tower move (0: the slicer's speeds)
+temperature: 220        # C while a colour change purges (0: the print temperature)
+#first_layer_speed: 0   # mm/s on the first layer (0: the slicer's speeds, it has to stick)
+#heat_lead: 17          # s before the purge the heating starts
+#cool_lead: 10          # s before the end of the purge it goes back to the print temperature
+```
+
+- At `SPLICER_PRINT_START` the link reads the tower's places from the print file (`;TYPE:Wipe tower`) and sends them
+  to Klipper as byte ranges of the file; the file itself is not changed. The console shows the speed, the flow it
+  means, and the number of hotter colour changes.
+- Amounts and path stay the slicer's, so the splice plan does not change. Travels and the part keep their speeds.
+- `M220` still scales the tower, so the link can slow it down while the P3 splices.
+- Heating and cooling run while printing, without a wait: the last lines before the purge are a little hotter. The
+  nozzle goes back to the temperature the file or the user has set.
+
 ## Simulation and tests
 
 ```bash
 python3 tests/test_planner.py
 python3 tests/test_core.py
+python3 tests/test_tower.py
 python3 tests/test_component.py                      # needs tornado
 python3 -P sim/sim_e2e.py
 python3 -P sim/sim_file.py print.gcode --splice-offset 30

@@ -85,7 +85,9 @@ class P3Link:
             st = await self.klippy_apis.subscribe_objects(OBJECTS)
             self._status_update(st)
             cf = await self.klippy_apis.query_objects({'configfile': ['settings']})
-            ex = ((cf.get('configfile') or {}).get('settings') or {}).get('extruder') or {}
+            st = (cf.get('configfile') or {}).get('settings') or {}
+            self.pr['tower'] = st.get('p3_tower')       # purge tower speed / temperature (None: not set up)
+            ex = st.get('extruder') or {}
             if 'min_extrude_temp' in ex:
                 self.pr['min_extrude'] = float(ex['min_extrude_temp'])
         except Exception:

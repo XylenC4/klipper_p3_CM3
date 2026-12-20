@@ -14,6 +14,10 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import math, re
+try:
+    from . import tower as _tower
+except ImportError:                     # used outside the package (simulation, tests)
+    import tower as _tower
 
 _WORD = re.compile(r'([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))')
 
@@ -42,7 +46,8 @@ class Planner:
         if not 1 <= i <= self.n_inputs:
             raise PlanError("tool T%d maps to input %d (1..%d)" % (tool, i, self.n_inputs))
         return i
-    def plan(self, lines):
+    def plan(self, lines, tower=None):
+        # tower: [p3_tower] settings (tower.settings): the purge tower runs at its own speed (rates only)
         lines = list(lines)
         start = 0
         for k, raw in enumerate(lines):
@@ -66,9 +71,13 @@ class Planner:
         seg_e = [0.]
         moves = 0
         first_tool = None
+        in_tower, layers = False, 0
         for k, raw in enumerate(lines):
             line = raw.split(';', 1)[0].strip()
             if raw.lstrip().startswith(';'):
+                it = _tower.is_tower(raw.strip())
+                in_tower = in_tower if it is None else it
+                layers += raw.startswith(';LAYER_CHANGE')
                 self._comment(raw, materials, info)
             if not line:
                 continue
@@ -121,6 +130,7 @@ class Planner:
                 if n in words:
                     new[a] = words[n] if abs_xyz else pos[a] + words[n]
             dist = math.sqrt(sum((new[a] - pos[a]) ** 2 for a in range(3)))
+            flat = new[:2] != pos[:2]
             if cmd in ('G2', 'G3') and ('I' in words or 'J' in words):
                 dist *= 1.1         # arcs: a little longer than the chord (rate estimate only)
             pos = new
@@ -139,6 +149,8 @@ class Planner:
             peak = max(peak, used)
             moves += 1
             v = feed / 60.
+            if tower and in_tower and flat and de > 0:
+                v = tower['first_layer_speed' if layers <= 1 else 'speed'] or v
             t = (dist / v) if dist > 1e-9 else abs(de) / v
             if de > 0:
                 seg_time[-1] += t

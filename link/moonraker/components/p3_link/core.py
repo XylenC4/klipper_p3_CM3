@@ -22,8 +22,10 @@
 import math, os, re, threading
 try:
     from . import planner as _planner
+    from . import tower as _tower
 except ImportError:                     # used outside the package (simulation, tests)
     import planner as _planner
+    import tower as _tower
 
 DEFAULTS = {
     'sync_every': 0.5,          # s between JOB_SYNC
@@ -288,13 +290,16 @@ class Core:
         if not isinstance(path, str):
             return self._prepare_lines(list(path))
         st = os.stat(path)
-        key = (path, st.st_size, st.st_mtime, self.calibrated())
+        key = (path, st.st_size, st.st_mtime, self.calibrated(), repr(self.pr.get('tower')))
         with self._prep_lock:
             if self._prep is not None and self._prep[0] == key:
                 return self._prep[1]
-            with open(path, errors='replace') as f:
-                lines = f.read().splitlines()
-            res = self._prepare_lines(lines)
+            with open(path, 'rb') as f:
+                data = f.read()
+            res = self._prepare_lines(data.decode('utf-8', 'replace').splitlines())
+            cfg = _tower.settings(self.pr.get('tower'))
+            if 'plan' in res and cfg and res['plan']['changes']:
+                res['tower'] = _tower.scan(data, cfg, self.planner.start_marker)
             self._prep = (key, res)
             return res
     def _prepare_lines(self, lines):
@@ -303,13 +308,30 @@ class Core:
         if errors:
             return {'error': '; '.join(errors)}
         try:
-            plan = self.planner.plan(lines)
+            plan = self.planner.plan(lines, _tower.settings(self.pr.get('tower')))
         except RuntimeError as e:
             return {'error': str(e)}
         short = self.first_short(plan)
         if short:
             return {'error': short}
         return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn)}
+    def _send_tower(self, prep):
+        # the purge tower's places in the print file to Klipper's [p3_tower] (none without that section)
+        if self.pr.get('tower') is None:
+            return
+        tw = prep.get('tower')
+        for line in _tower.commands(tw):
+            self._printer(line)
+        cfg = _tower.settings(self.pr['tower'])
+        if not tw or not (tw['tower'] or tw['first']):
+            return
+        what = []
+        if cfg['speed'] and tw['tower']:
+            what.append('%.0f mm/s (%.1f mm3/s)' % (cfg['speed'], cfg['speed'] * tw['flow']))
+        if tw['heat']:
+            what.append('%.0f C at %d colour changes' % (cfg['temperature'], len(tw['heat'])))
+        if what:
+            self._msg('P3: purge tower at ' + ', '.join(what))
     def on_print_start(self, path, now=0., prep=None):
         if self.gone and self.state in ('prepare', 'manual_load'):
             return self._resume_job(path, now, prep)
@@ -332,6 +354,7 @@ class Core:
         for w in prep['warns']:
             self._msg('P3 file: ' + w)
         self.plan = plan
+        self._send_tower(prep)
         caps = self._job().get('capabilities') or {}
         self.warnings = _planner.preflight(plan, caps)
         for w in self.warnings:
@@ -387,6 +410,7 @@ class Core:
                                ' print or cancel the P3 job (SPLICER_UNLOAD) first' % (self.job_file or 'a print',))
         self.gone = False
         self._close_gone_prompt()
+        self._send_tower(prep)
         self.start_t = now
         self.cold_prompt = False
         self._msg('P3: the job for this print is already prepared: it goes on (SPLICER_PRINT_START skipped on the P3)')
