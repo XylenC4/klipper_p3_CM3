@@ -147,6 +147,7 @@ class P3Job:
         self.host_seen = None
         self.segments = []              # [[input (0-based), length E]]
         self.plan_complete = False
+        self.scale_review = None        # scale fitted by the last job, not saved yet: the screen asks to save / discard
         self._reset_job()
         self.printer.register_event_handler('klippy:connect', self._connect)
         self.printer.register_event_handler('klippy:ready', self._ready)
@@ -156,7 +157,7 @@ class P3Job:
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
                     'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
-                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH'):
+                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
         self.inp = self.printer.lookup_object('p3_inputs')
@@ -1248,6 +1249,7 @@ class P3Job:
         if inp.busy or inp.lock or self.sp.running or self.sp.session is not None:
             raise gcmd.error("JOB_START: the P3 is busy (%s)" % (inp.lock or 'another procedure',))
         segs, complete = self.segments, self.plan_complete
+        self.scale_review = None        # not answered: the new value stays pending (SAVE_CONFIG)
         self._reset_job()
         self.segments, self.plan_complete = segs, complete
         mats = gcmd.get('MATERIALS', '')
@@ -1463,13 +1465,65 @@ class P3Job:
         self.state = 'ending'
         # the fitted scale is the start value of the next job (joints made before loading use it)
         if self.fit is not None and 'scale' not in self.warnings:
+            old_default, old_sigma = self.scale_default, self.scale_sigma_default
             self.scale_default = round(self.scale, 5)
             self.scale_sigma_default = min(self.scale_sigma_default, 0.002)
             cf = self.printer.lookup_object('configfile')
+            if self.scale_review is None:
+                # what to go back to on discard: the values before (in the file's SAVE_CONFIG block or pending)
+                self.scale_review = {'old': old_default, 'old_sigma': old_sigma, 'before': self._autosave_get()}
+            self.scale_review.update(new=round(self.scale, 5), n=self.fit['n'])
             cf.set(self.name, 'scale', "%.5f" % (self.scale,))
             cf.set(self.name, 'scale_sigma', "%.4f" % (self.scale_sigma_default,))
             gcmd.respond_info("JOB: scale %.5f from %d buffer references (SAVE_CONFIG to keep)"
                               % (self.scale, self.fit['n']))
+    def _autosave_get(self):
+        a = getattr(self.printer.lookup_object('configfile'), 'autosave', None)
+        if a is None:
+            return {}
+        fc, pend = a.fileconfig, a.status_save_pending.get(self.name) or {}
+        return {k: (fc.get(self.name, k) if fc.has_section(self.name) and fc.has_option(self.name, k) else None,
+                    k in pend) for k in ('scale', 'scale_sigma')}
+    def _review_check(self, gcmd, cmd):
+        if self.scale_review is None:
+            raise gcmd.error("%s: no fitted scale to save or discard" % (cmd,))
+        if self.state in ACTIVE or self.task_running:
+            raise gcmd.error("%s: job %s" % (cmd, self.state))
+    cmd_JOB_SCALE_SAVE_help = "Keep the scale the last job fitted: SAVE_CONFIG (Klipper restarts)"
+    def cmd_JOB_SCALE_SAVE(self, gcmd):
+        self._review_check(gcmd, 'JOB_SCALE_SAVE')
+        self.scale_review = None
+        self.printer.lookup_object('gcode').run_script_from_command('SAVE_CONFIG')
+    cmd_JOB_SCALE_DISCARD_help = "Forget the scale the last job fitted: the one before stays (no restart)"
+    def cmd_JOB_SCALE_DISCARD(self, gcmd):
+        self._review_check(gcmd, 'JOB_SCALE_DISCARD')
+        r, self.scale_review = self.scale_review, None
+        a = getattr(self.printer.lookup_object('configfile'), 'autosave', None)
+        if a is None:
+            r['before'] = {}
+            pend = {}
+        else:
+            pend = dict(a.status_save_pending)
+        sec = dict(pend.get(self.name) or {})
+        for k, (val, was_pending) in r['before'].items():
+            if val is None:
+                if a.fileconfig.has_section(self.name) and a.fileconfig.has_option(self.name, k):
+                    a.fileconfig.remove_option(self.name, k)
+            else:
+                a.fileconfig.set(self.name, k, val)
+            if was_pending:
+                sec[k] = val
+            else:
+                sec.pop(k, None)
+        if sec:
+            pend[self.name] = sec
+        else:
+            pend.pop(self.name, None)
+        if a is not None:
+            a.status_save_pending = pend
+            a.save_config_pending = bool(pend)
+        self.scale_default, self.scale_sigma_default = r['old'], r['old_sigma']
+        gcmd.respond_info("JOB: scale %.5f discarded, %.5f stays" % (r['new'], r['old']))
     cmd_JOB_UNLOAD_help = "Retract the string into the current input and park it (after JOB_END; the printer" \
                           " has released the filament): JOB_UNLOAD [FORCE=0]"
     def cmd_JOB_UNLOAD(self, gcmd):
@@ -1809,6 +1863,8 @@ class P3Job:
             else:
                 margin = 999.
         return {
+            'scale_review': None if self.scale_review is None else {
+                k: self.scale_review[k] for k in ('new', 'old', 'n')},
             'state': self.state, 'step': self.step, 'message': self.message, 'error': self.error,
             'warnings': dict(self.warnings), 'name': self.job_name, 'paused': self.paused,
             'loaded': self.loaded, 'segments': len(self.segments), 'plan_complete': self.plan_complete,
