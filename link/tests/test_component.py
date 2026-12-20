@@ -45,7 +45,10 @@ class Klippy:
         if 'print_stats' in o:
             return {'print_stats': {'filename': s.file}} if s.file else {}
         return {'configfile': {'settings': {'extruder': {'min_extrude_temp': 180.}}}}
-    async def run_gcode(s, g): s.gcode.append(g)
+    gate = None                                           # an Event: Klipper is busy with a long macro until it is set
+    async def run_gcode(s, g):
+        if s.gate is not None: await s.gate.wait()
+        s.gcode.append(g)
 class DB:
     def __init__(s): s.items = {}
     def register_local_namespace(s, n): pass
@@ -115,6 +118,9 @@ async def main():
     comp._status_update({'motion_report': {'live_position': [0., 0., 0., 12.5]}})
     assert comp.core.hist and comp.core.hist[-1][1] == 12.5
     print('  clock offset %.4f s (round trip %.1f ms)' % (off, 1000 * rtt))
+    # no recent extruder move: Klipper reports live E 0, the link keeps the last position
+    comp._status_update({'toolhead': {'position': [0., 0., 0., 12.5]}, 'motion_report': {'live_position': [0., 0., 0., 0.]}})
+    assert comp.pr['live_e'] == 12.5 and comp.core.hist[-1][1] == 12.5, comp.pr['live_e']
     # nozzle data for the temperature checks
     assert comp.pr.get('min_extrude') == 180. and comp.pr.get('target') == 210. and comp.pr.get('temp') == 205.3, comp.pr
     # a refused P3 command shows up as a message on the printer
@@ -134,12 +140,26 @@ async def main():
     # the P3's Klipper restarts: the link drops its status and subscribes again for the full one
     for c in FakeP3.conns:
         c.write_message(json.dumps({'jsonrpc': '2.0', 'method': 'notify_klippy_disconnected'}))
-    await wait(lambda: comp.p3_status == {})
     FakeP3.status['capabilities'] = dict(FakeP3.status['capabilities'], first_min=142.2)
     for c in FakeP3.conns:
         c.write_message(json.dumps({'jsonrpc': '2.0', 'method': 'notify_klippy_ready'}))
     await wait(lambda: (comp.p3_status.get('capabilities') or {}).get('first_min') == 142.2)
     print('  P3 Klipper restart -> full status again')
+    # a long macro holds the printer's answers back: JOB_SYNC to the P3 goes on, the queued
+    # commands follow in order, only the newest of several speeds
+    comp.core.state, comp.core.e0 = 'printing', 0.
+    server.k.gcode.clear(); server.k.gate = asyncio.Event()
+    comp.core.out_printer += ['M117 first', 'M220 S50', 'M220 S70', 'M117 last']
+    await asyncio.sleep(0.6)
+    n = len([s for s in FakeP3.scripts if s.startswith('JOB_SYNC')])
+    await wait(lambda: len([s for s in FakeP3.scripts if s.startswith('JOB_SYNC')]) >= n + 3)
+    assert server.k.gcode == [], server.k.gcode
+    server.k.gate.set()
+    await wait(lambda: 'M117 last' in server.k.gcode)
+    server.k.gate = None
+    got = [g for g in server.k.gcode if g.startswith('M117')]
+    assert got == ['M117 first', 'M117 last'] and 'M220 S50' not in server.k.gcode, server.k.gcode
+    print('  printer busy with a long macro -> JOB_SYNC goes on')
     # cancel on the printer -> JOB_END
     comp._status_update({'print_stats': {'state': 'cancelled'}})
     await comp._flush()

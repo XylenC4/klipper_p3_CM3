@@ -19,7 +19,7 @@
 #          at that moment from its history of position reports (JOB_REF): no network delay in the scale fit.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import math, os, re
+import math, os, re, threading
 try:
     from . import planner as _planner
 except ImportError:                     # used outside the package (simulation, tests)
@@ -102,6 +102,8 @@ class Core:
         self.cfg = dict(DEFAULTS)
         self.cfg.update(cfg or {})
         self.store = store if store is not None else {}
+        self._prep = None                   # (file key, prepare() result): the file check and the start share it
+        self._prep_lock = threading.Lock()
         self.planner = _planner.Planner(tool_map=_planner.parse_tool_map(self.cfg['tool_map']),
                                         splice_offset=self.cfg['splice_offset'], n_inputs=int(self.cfg['inputs']))
         self.p3 = None
@@ -278,9 +280,39 @@ class Core:
     def calibrated(self):
         return self.store.get('path') is not None and self.store.get('to_extruder') is not None
     # ---- print
-    def on_print_start(self, path, now=0.):
+    def prepare(self, path):
+        """File checks and splice plan of a print file -> {'error'} or {'plan', 'warns',
+        'file_temp'}. Seconds on a Raspberry Pi 3: the component runs it in a thread (Moonraker's loop keeps
+        answering its websockets); the result is kept per file (path, size, mtime), so the file check at the
+        print start and SPLICER_PRINT_START compute it once."""
+        if not isinstance(path, str):
+            return self._prepare_lines(list(path))
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime, self.calibrated())
+        with self._prep_lock:
+            if self._prep is not None and self._prep[0] == key:
+                return self._prep[1]
+            with open(path, errors='replace') as f:
+                lines = f.read().splitlines()
+            res = self._prepare_lines(lines)
+            self._prep = (key, res)
+            return res
+    def _prepare_lines(self, lines):
+        mn = self.pr.get('min_extrude') or 170.
+        errors, warns = _planner.verify(lines, mn, self.planner.start_marker)
+        if errors:
+            return {'error': '; '.join(errors)}
+        try:
+            plan = self.planner.plan(lines)
+        except RuntimeError as e:
+            return {'error': str(e)}
+        short = self.first_short(plan)
+        if short:
+            return {'error': short}
+        return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn)}
+    def on_print_start(self, path, now=0., prep=None):
         if self.gone and self.state in ('prepare', 'manual_load'):
-            return self._resume_job(path, now)
+            return self._resume_job(path, now, prep)
         if self.state not in ('idle', 'done', 'error'):
             if self._job().get('state') in (None, 'idle') and not self.state.startswith('cal'):
                 # the P3 has no job: what the link still holds is over (a print that ended without
@@ -291,22 +323,14 @@ class Core:
                 raise RuntimeError("P3: busy (%s)" % (self.state,))
         if self._job().get('state') not in (None, 'idle'):
             raise RuntimeError("P3: the P3 job is %s (finish or reset it first)" % (self._job().get('state'),))
-        if isinstance(path, str):
-            with open(path, errors='replace') as f:
-                lines = f.read().splitlines()
-        else:
-            lines = list(path)
-        errors, warns = _planner.verify(lines, self.pr.get('min_extrude') or 170., self.planner.start_marker)
-        if errors:
-            raise RuntimeError('; '.join(errors))
-        short = self.first_short(self.planner.plan(lines))
-        if short:
-            raise RuntimeError(short)
+        prep = prep or self.prepare(path)
+        if 'error' in prep:
+            raise RuntimeError(prep['error'])
+        plan = prep['plan']
         self._reset()
-        self.file_temp = _file_temp(lines, self.pr.get('min_extrude') or 170.)
-        for w in warns:
+        self.file_temp = prep['file_temp']
+        for w in prep['warns']:
             self._msg('P3 file: ' + w)
-        plan = self.planner.plan(lines)
         self.plan = plan
         caps = self._job().get('capabilities') or {}
         self.warnings = _planner.preflight(plan, caps)
@@ -349,15 +373,13 @@ class Core:
         if name:
             line += ' NAME=%s' % (''.join(c if c.isalnum() or c in '._-' else '_' for c in name)[:40],)
         return line
-    def _resume_job(self, path, now):
+    def _resume_job(self, path, now, prep=None):
         # the print was started again after it stopped before it started: the P3 still has the job; same file and
         # parameters -> it goes on with it (no new JOB_START), else refused
-        if isinstance(path, str):
-            with open(path, errors='replace') as f:
-                lines = f.read().splitlines()
-        else:
-            lines = list(path)
-        plan = self.planner.plan(lines)
+        prep = prep or self.prepare(path)
+        if 'error' in prep:
+            raise RuntimeError(prep['error'])
+        plan = prep['plan']
         sig = (self._start_line(plan, path), [list(x) for x in plan['segments']])
         if sig != self.start_sig:
             self.gone_prompt = False                # the dialog again
