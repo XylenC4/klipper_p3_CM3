@@ -14,7 +14,7 @@ g['P_GEAR'] = GEAR; P.P_EN = GEAR + HOTEND
 PATH0 = 879.3                                      # tip at the encoder: string past home_1 (+ the full buffer)
 COMP = 3.5
 
-def run(before, slip=False, manual=False):
+def run(before, slip=False, deaf=0):
     # the 2nd cut comes due with the tip `before` mm from the gears (encoder), by the first segments' lengths
     c = GEAR - before + PATH0 + job._buf_max() + 19.65
     segs = [(c - 400.) / SCALE, 400. / SCALE, 330., 330., 400.]
@@ -28,7 +28,7 @@ def run(before, slip=False, manual=False):
             lines.append('G1 X%.0f E%.4f F1200' % (x, e))
     lines.append('SPLICER_PRINT_END')
     store = {'to_extruder': GEAR, 'path': GEAR + HOTEND, 'scale': SCALE}
-    drv = g['setup'](lines, a_true=SCALE, store=store, scale=SCALE, cfg={'auto_load': 0} if manual else None)
+    drv = g['setup'](lines, a_true=SCALE, store=store, scale=SCALE)
     core = g['HOST'].core
     st = job.get_status(g['clock'].t)
     store['path_cal_id'] = st.get('path_cal_id')
@@ -46,25 +46,38 @@ def run(before, slip=False, manual=False):
             seen['max_c'] = max(seen['max_c'], end)    # where the splice carries the free tip
         return real(nj)
     job._splice_next = splice
-    def ext(mm):
-        for l in ('M83', 'G1 E%.3f F300' % (mm,)): g['PR'].inject(l)
     def user(t):
-        if manual and core.state == 'manual_load' and not job.requests and not g['PR'].busy():
-            # by hand: to the gears, Gripped, extrude to the nozzle, Loaded
-            if not job.gripped:
-                if OUT.c_enc() < GEAR - 0.5 and not job.push_extra and job.step != 'push':
-                    job.cmd_JOB_FEED(g['G'](LENGTH=min(10., GEAR - OUT.c_enc() + 1.)))
-                elif OUT.c_enc() >= GEAR - 0.5 and not job.push_extra:
-                    if not OUT.grabbed: ext(3.)
-                    else: job.cmd_JOB_FEED(g['G'](GRIPPED=1))
-            elif not job.cut_hold and OUT.c_enc() < GEAR + HOTEND - 0.5:
-                ext(min(5., (GEAR + HOTEND - OUT.c_enc()) / SCALE))
-            elif not job.cut_hold:
-                core.cmd_loaded()
         seen['hold'] = seen['hold'] or job.cut_hold
         if OUT.grabbed and core.state in ('loading', 'printing'):
             seen['max_loop'] = max(seen['max_loop'], OUT.loop); seen['min_loop'] = min(seen['min_loop'], OUT.loop)
-    drv.user = user
+    core_enter, sim_ext = core._enter_gears, g['PR']._extrude
+    seen['tries'] = []; seen['asked'] = 0
+    def enter(more=0.):
+        seen['tries'].append(GEAR - OUT.c_enc()); core_enter(more)
+    core._enter_gears = enter
+    def extrude(de):
+        if not OUT.grabbed and core.state == 'loading':
+            seen.setdefault('turns_at', GEAR - OUT.c_enc())
+            if len(seen['tries']) <= deaf:
+                return
+        was = OUT.grabbed
+        sim_ext(de)
+        if OUT.grabbed and not was:
+            seen['v_ext'] = g['PR'].move[1]
+    g['PR']._extrude = extrude
+    feed = job._feed
+    def feed_(dist, speed, cond=None):
+        if job.state == 'loading' and not job.gripped:
+            seen['v_p3'] = max(seen.get('v_p3', 0.), speed)
+        return feed(dist, speed, cond)
+    job._feed = feed_
+    def user_(t):
+        user(t)
+        if core.state == 'load_failed' and not job.requests:
+            seen['asked'] += 1
+            assert not job.gripped and not job.loaded
+            job.cmd_JOB_REQUEST(g['G'](ACTION='load_retry'))
+    drv.user = user_
     if slip:
         def pulled(over):                              # the extruder lets go: the string comes back
             OUT.grabbed = False; OUT.loop = 0.
@@ -73,11 +86,11 @@ def run(before, slip=False, manual=False):
     try:
         g['run_until'](lambda: core.state in ('done', 'error', 'cancelled'), 20000)
     finally:
-        job._splice_next = real; job._cut_back = back
+        job._splice_next = real; job._cut_back = back; job._feed = feed
     return core, seen, g['arrival_errors']()
 
 if __name__ == '__main__':
-    dist = [float(x) for x in sys.argv[1:]] or [-5., 1., 13., 40., 75., 82., 95., 140.]
+    dist = [float(x) for x in sys.argv[1:]] or [-16., 1., 13., 40., 75., 85., 95., 140.]
     if not sys.argv[1:]:
         # without it: the splice carries the tip past the gears (the fault of 2026-12-20)
         keep = job._must_hold; job._must_hold = lambda R: False
@@ -92,9 +105,12 @@ if __name__ == '__main__':
         print('  extruder slips: %s' % (job.error,))
         assert job.state == 'error' and 'does not hold' in job.error, (job.state, job.error)
         job.inp.lock = None
-        core, seen, errs = run(13., manual=True)
-        print('  manual load: %s, back %.0f mm, joints %s' % ('held' if seen['hold'] else 'NOT held', seen.get('back', 0.), ' '.join('%+.1f' % e for e in errs)))
-        assert core.state == 'done' and seen['hold'] and 'back' in seen and seen['max_c'] <= GEAR + 3.5 and all(abs(e) < 3. for e in errs), (core.state, core.error, job.error, seen, errs)
+        for deaf in (1, 4):
+            # the gears take the tip only at a later try: by itself, after 3 tries with the user's 'Try again'
+            core, seen, errs = run(13., deaf=deaf)
+            print('  taken at try %d: asked the user %d x, joints %s' % (len(seen['tries']), seen['asked'], ' '.join('%+.1f' % e for e in errs)))
+            assert core.state == 'done' and len(seen['tries']) == deaf + 1 and seen['asked'] == deaf // 3, (core.state, core.error, seen)
+            assert not W.errors and all(abs(e) < 3. for e in errs) and g['PR'].starved == 0., errs
     for before in dist:
         core, seen, errs = run(before)
         PR = g['PR']
@@ -103,7 +119,9 @@ if __name__ == '__main__':
                  seen['min_loop'], seen['max_loop'], ' '.join('%+.1f' % e for e in errs)))
         assert core.state == 'done' and job.state == 'idle' and not W.errors and not OUT.errors, (core.state, core.error, job.error, W.errors, OUT.errors)
         assert seen['max_c'] <= GEAR + 3.5, seen
+        assert 8. < seen['turns_at'] < 12. and seen['v_p3'] <= 2. and seen['v_ext'] * SCALE < 2.1 and len(seen['tries']) == 1, seen
         assert PR.starved == 0. and len(errs) == 4 and all(abs(e) < 3. for e in errs), (PR.starved, errs)
         push = job._splice_push() + job.hold_margin
-        assert seen['hold'] == (-3. < before < push - 3.), (before, push, seen)
+        assert seen['hold'] == (-13. < before < push + 7.), (before, push, seen)
+    print('  extruder starts with the tip %.0f mm before the gears, P3 %.1f mm/s, extruder %.1f mm/s of filament' % (seen['turns_at'], seen['v_p3'], seen['v_ext'] * SCALE))
     print('loading with a held splice OK')

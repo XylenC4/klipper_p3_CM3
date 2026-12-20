@@ -76,19 +76,16 @@ c.out_printer = []; c.pr['temp'] = 208.
 c._printer('G1 E5.00 F300')
 assert c.out_printer == ['G1 E5.00 F300'], c.out_printer
 c2 = hostcore.Core({}, {}); c2._hot('x'); assert c2._hot_wait() is None
-# auto mode (load and start by itself) only once calibrated, and only with auto_load
 caps = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 80., 'feed_speed': 15., 'splice_time': 40.,
                                           'buffer_usable': 94.}}
-# LOAD_OUT from the stored calibration: automatic 3 mm into the gears, manual 20 mm before them; the
+# LOAD_OUT from the stored calibration: 10 mm before the gears; the
 # stored values go along for the loading screen
-for store, cfg, manual, load_out in (({'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}, {}, False, 'LOAD_OUT=1353.0'),
-                                     ({'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}, {'auto_load': 0}, True, 'LOAD_OUT=1330.0')):
+for store, cfg, load_out in (({'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}, {}, 'LOAD_OUT=1340.0'),):
     c3 = hostcore.Core(cfg, store); c3.on_p3_status(caps, 0.); c3.on_print_start(lines, 0.)
     js = [l for l in c3.out_p3 if l.startswith('JOB_START')][0]
-    assert c3.manual == manual, (c3.manual, manual)
     assert (load_out in js) if load_out else 'LOAD_OUT' not in js, js
     assert ('TO_EXTRUDER=1350.0 PATH=1450.0' in js) == bool(store), js
-print('  nozzle checks and auto_load OK')
+print('  nozzle checks and load position OK')
 # P3 job stopped (STOP on the P3), failed before the print ran or a P3 error while printing: cancel (red message);
 # on_p3_error: pause keeps a print with a P3 error paused
 for jst, printing, cmd, mode in (('aborted', False, 'CANCEL_PRINT', 'cancel'), ('aborted', True, 'CANCEL_PRINT', 'cancel'),
@@ -121,6 +118,9 @@ assert len(c5.out_printer) == n                         # shown once
 js = [l for l in c5.out_p3 if l.startswith('JOB_HOST')]
 assert js and 'HEAT=215 ASK=1' in js[-1], js                # the P3 screen asks too, with the file's temperature
 c5.pr.update({'target': 215.}); c5.tick(3.); c5.tick(5.5)
+assert c5.state == 'prepare' and not [l for l in c5.out_p3 if 'JOB_FEED' in l]     # still heating: nothing moves
+c5.pr.update({'temp': 214.}); c5.tick(6.); c5.tick(7.5)
+assert any(l == 'JOB_FEED LENGTH=23.0 SPEED=2.0' for l in c5.out_p3), c5.out_p3      # (this status has no encoder)
 assert 'ASK=0' in [l for l in c5.out_p3 if l.startswith('JOB_HOST')][-1]
 assert c5.state == 'loading' and 'RESPOND TYPE=command MSG="action:prompt_end"' in c5.out_printer, c5.out_printer
 print('  P3 load with a cold hotend -> heat-or-cancel dialog, heated again -> loads OK')

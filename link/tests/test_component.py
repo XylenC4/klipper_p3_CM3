@@ -103,7 +103,7 @@ async def main():
     await wait(lambda: any(s.startswith('JOB_START') for s in FakeP3.scripts))
     assert any(s.startswith('JOB_ADD_SEGMENTS') for s in FakeP3.scripts)
     js = [s for s in FakeP3.scripts if s.startswith('JOB_START')][0]
-    assert 'LOAD_OUT=1353.0' in js and 'NAME=a.gcode' in js and 'MATERIALS=' in js, js
+    assert 'LOAD_OUT=1340.0' in js and 'NAME=a.gcode' in js and 'MATERIALS=' in js, js
     assert 'END_OUT=150.0' in js, js                # gears->nozzle 1450 - 1350 + end_margin 50
     print('  print start ->', js)
     # the P3 waits for loading: the printer gets the load moves (relative, state saved)

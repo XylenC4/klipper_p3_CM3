@@ -63,7 +63,7 @@ class P3Link:
         self._printer_lock = self._printer_task = None
         self.server.register_event_handler('server:klippy_ready', self._klippy_ready)
         self.server.register_event_handler('server:status_update', self._status_update)
-        for name in ('print_start', 'tool', 'print_end', 'calibrate', 'push', 'feed', 'color_seen', 'loaded',
+        for name in ('print_start', 'tool', 'print_end', 'calibrate', 'push', 'feed', 'color_seen', 'load_retry',
                      'unload', 'status'):
             self.server.register_remote_method('p3_' + name, getattr(self, '_rm_' + name))
         self.server.register_endpoint('/server/p3/status', ['GET'], self._ep_status)
@@ -385,8 +385,8 @@ class P3Link:
         await self._run(self.core.cmd_feed, float(length))
     async def _rm_color_seen(self):
         await self._run(self.core.cmd_color_seen)
-    async def _rm_loaded(self):
-        await self._run(self.core.cmd_loaded)
+    async def _rm_load_retry(self):
+        await self._run(self.core.cmd_load_retry)
     async def _rm_unload(self):
         await self._run(self.core.cmd_unload)
     async def _rm_status(self):

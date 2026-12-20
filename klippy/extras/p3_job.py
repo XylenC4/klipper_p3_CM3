@@ -205,6 +205,7 @@ class P3Job:
         self.tip_at_encoder = None
         self.enc_zeroed = False         # the encoder is zeroed once, before the tip reaches it
         self.fill_start = None
+        self.push_speed = None          # loading: speed of that push (None: feed_speed)
         self.push_extra = 0.            # loading: mm still to push (> 0) or to retract (< 0)
         self.cut_hold = False           # loading: the next cut waits until the extruder holds the tip (_must_hold)
         self.cut_gate = False           # back at the cut position: splice once the buffer has room for its push
@@ -768,7 +769,7 @@ class P3Job:
             return False
         enc = self._enc()
         goal = self.load_out_job if self.state == 'preparing' else enc + self.push_extra
-        limit = max(self.load_out_job, self.stored_cal['to_extruder'])
+        limit = self.load_out_job                       # the printer takes the tip in from there
         return enc + R <= max(goal, enc) + 0.3 and enc + R + self._splice_push() + self.hold_margin > limit
     def _cut_back(self, over):
         # the extruder holds the tip: the drive pulls the string back until the blade is at the cut position again,
@@ -892,7 +893,7 @@ class P3Job:
                     self._set('loading', 'waiting for the printer to load')
                 elif self.state == 'loading':
                     self._set('push', 'pushing the tip %.0f mm further' % (dist,))
-                    self._feed(dist, self.feed_speed)
+                    self._feed(dist, self.push_speed or self.feed_speed)
                     self.push_extra = max(0., self.push_extra - dist)
                     if self.push_extra <= 0.05:
                         self._set('loading', 'waiting for the printer to load')
@@ -1240,7 +1241,7 @@ class P3Job:
                     self._correct_event(ev, e)
                 return
     cmd_JOB_FEED_help = "While the job waits for loading: push the tip further out (LENGTH > 0) or back (< 0, only" \
-                        " what was pushed beyond LOAD_OUT and only before the extruder holds it): JOB_FEED LENGTH=<mm>;" \
+                        " what was pushed beyond LOAD_OUT and only before the extruder holds it): JOB_FEED LENGTH=<mm> [SPEED=<mm/s>];" \
                         " JOB_FEED GRIPPED=1: the printer's extruder holds the tip now"
     def cmd_JOB_FEED(self, gcmd):
         if self.state != 'loading' or self.loaded:
@@ -1248,6 +1249,8 @@ class P3Job:
         if gcmd.get_int('GRIPPED', 0):
             self.gripped = True
         length = gcmd.get_float('LENGTH', 0., minval=-500., maxval=500.)
+        if length:
+            self.push_speed = gcmd.get_float('SPEED', None, above=0., maxval=self.feed_speed)
         if length < 0.:
             if self.gripped:
                 raise gcmd.error("JOB_FEED: the printer's extruder holds the filament, no retracting now")
@@ -1257,12 +1260,12 @@ class P3Job:
                                  % (self.load_out_job,))
             length = max(length, -room)
         self.push_extra += length
-    REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'loaded': (), 'heat': ('TEMP',),
+    REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'load_retry': (), 'heat': ('TEMP',),
                 'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL'),
                 'extruder_cal': ('A', 'LOAD_OUT', 'MATERIAL'), 'cal_save': (), 'cal_discard': (),
                 'to_color': ('HOTEND', 'TEMP')}
     cmd_JOB_REQUEST_help = "Screen wizard -> printer host: JOB_REQUEST ACTION=extrude|grab_test LENGTH=<mm> | color_seen |" \
-                           " loaded | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL= |" \
+                           " load_retry | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL= |" \
                            " extruder_cal A= LOAD_OUT= MATERIAL= | cal_save | cal_discard |" \
                            " to_color HOTEND=<mm extruder -> nozzle> TEMP="
     def cmd_JOB_REQUEST(self, gcmd):
@@ -1321,10 +1324,11 @@ class P3Job:
                         'old_path': gcmd.get_float('OLD_PATH', None, minval=0., maxval=5000.)}
     cmd_JOB_HOST_help = "The printer host's nozzle data for the screen: JOB_HOST NOZZLE= TARGET= MIN= PRINTING=0|1"
     def cmd_JOB_HOST(self, gcmd):
-        # HEAT: the print file's nozzle temperature, ASK=1: the printer host asks to heat the nozzle for loading
+        # HEAT: the print file's nozzle temperature, ASK=1: the printer host asks to heat the nozzle for loading,
+        # ASK=2: the extruder did not take the filament: try again (JOB_REQUEST ACTION=load_retry) or stop
         self.host_info = {'nozzle': gcmd.get_float('NOZZLE', None), 'target': gcmd.get_float('TARGET', None),
                           'min': gcmd.get_float('MIN', None), 'printing': bool(gcmd.get_int('PRINTING', 0)),
-                          'heat': gcmd.get_float('HEAT', 0.), 'ask': bool(gcmd.get_int('ASK', 0))}
+                          'heat': gcmd.get_float('HEAT', 0.), 'ask': gcmd.get_int('ASK', 0)}
         self.host_seen = self.reactor.monotonic()
     cmd_JOB_SHIFT_help = "The printer extruded E mm outside the plan (macros): the joints not cut yet move by it:" \
                          " JOB_SHIFT E=<mm>"
