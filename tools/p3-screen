@@ -2327,6 +2327,20 @@ class Screen:
     def load_wizard(self):
         j = self.job()
         return j.get('state') == 'loading' and not j.get('loaded') and self.lw_is_cal(j)
+    def load_blocked(self):
+        # the tip push did not come out of the P3 (old filament in the way): unload by hand, then Continue
+        j = self.job()
+        return bool(j.get('load_blocked')) and j.get('state') in JOB_ACTIVE
+    def draw_blocked(self, d, j):
+        d.text((24, 88), 'Filament path blocked', font=self.f_mid, fill=(250, 200, 50))
+        d.text((24, 130), 'The encoder does not see the filament come out of the P3:', font=self.f_small, fill=FG)
+        d.text((24, 158), 'old filament is probably still in the tube or the extruder.', font=self.f_small, fill=FG)
+        d.text((24, 196), '1. Unplug the tube at the printer, pull the old filament out', font=self.f_small, fill=FG)
+        d.text((24, 224), '2. Plug the tube back in', font=self.f_small, fill=FG)
+        d.text((24, 252), '3. Continue: the P3 pushes on slowly and checks again', font=self.f_small, fill=FG)
+        self.button(d, JOB_LEFT, 'Continue')
+        if self.running or self.message:
+            d.text((JOB_RIGHT[0], JOB_LEFT[1] + 20), (self.running or self.message)[:30], font=self.f_small, fill=DIM)
     def load_failed(self):
         # the printer's extruder did not take the filament: try again or stop
         h = self.host()
@@ -2659,6 +2673,10 @@ class Screen:
         st = self.job().get('state')
         if inside(MENU_BTN, x, y):
             self.page = 'menu'
+        elif self.load_blocked() and inside(JOB_LEFT, x, y):
+            self.run('JOB_LOAD_CONTINUE', 'continue')
+        elif self.load_blocked():
+            return
         elif self.heat_ask() and inside(JOB_LEFT, x, y):
             self.request('ACTION=heat TEMP=%d' % (self.heat_temp(),), 'heat')
         elif self.heat_ask():
@@ -2828,6 +2846,13 @@ class Screen:
                 'aborted': (240, 110, 110)}.get(st, (120, 170, 255))
         d.text((250, 26), st + (' - %s' % j['name'] if j.get('name') else ''), font=self.f_mid, fill=scol)
         self.button(d, MENU_BTN, 'Menu')
+        if self.load_blocked():
+            self.draw_blocked(d, j)
+            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
+            tw = d.textlength('STOP', font=self.f_big)
+            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
+            self.draw_bar(d)
+            return
         if self.lw_is_cal(j) and j.get('state') == 'preparing' and not self.heat_ask():
             self.draw_ecal_steps(d, j)
             d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))

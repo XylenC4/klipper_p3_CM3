@@ -112,6 +112,7 @@ class P3Inputs:
         self.bar_top = config.getint('touch_bar_top', 384)
         self.bar_width = config.getint('touch_bar_width', 800, minval=1)
         self.stop_request = False
+        self.flow_pos = None            # during a flow move: its position now (mm from its start, signed)
         self.lock = ''                  # set by p3_splice while a splice tuning waits
         self.usage = None               # p3_usage (EEPROM counters), optional
         self.inputs = [{'homed': False, 'error': '', 'busy': False}
@@ -269,6 +270,7 @@ class P3Inputs:
                 return d0 + vc * x - .5 * acc * x * x
             return st['done']
         at_seen = None
+        self.flow_pos = lambda: sign * pos_at(mcu.estimated_print_time(self.reactor.monotonic()))
         v = speed
         if total <= v * v / a:
             v = min(v, math.sqrt(total * a))
@@ -292,6 +294,7 @@ class P3Inputs:
                 cruise -= p
             seg(0., 0., v / a, v, v)
         self._wait_axes(axes)
+        self.flow_pos = None
         if self.usage is not None:
             # usage counters: filament moved by the outgoing drive (net)
             for ms, f in axes:

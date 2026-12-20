@@ -72,6 +72,12 @@ class P3Job:
         self.encoder_speed = config.getfloat('encoder_speed', 15., above=0.)
         # loading wizard 'tip back': stops on the encoder, runs on ~0.8 s x speed past it
         self.tip_back_speed = config.getfloat('tip_back_speed', 15., above=0.)
+        # pushing the tip to the extruder: the last load_check_length mm before the stop slowly (load_check_speed),
+        # the encoder has to count what the drives push out within load_hysteresis mm; if not, old filament blocks
+        # the path: the P3 waits until the user unloaded it and plugged the tube back in (JOB_LOAD_CONTINUE)
+        self.load_check_length = config.getfloat('load_check_length', 150., minval=0.)
+        self.load_check_speed = config.getfloat('load_check_speed', 10., above=0.)
+        self.load_hysteresis = config.getfloat('load_hysteresis', 5., above=0.)
         self.refill_margin = config.getfloat('refill_margin', 20., above=2.)
         # cut-off without room: how long the P3 waits for JOB_PUSH_OUT (tube unclamped), the extra push past the gear
         self.unclamp_timeout = config.getfloat('unclamp_timeout', 1800., above=0.)
@@ -157,7 +163,7 @@ class P3Job:
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
                     'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
-                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD'):
+                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD', 'JOB_LOAD_CONTINUE'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _connect(self):
         self.inp = self.printer.lookup_object('p3_inputs')
@@ -228,6 +234,7 @@ class P3Job:
         self.unclamped = False          # the user confirmed the tube as unclamped (JOB_PUSH_OUT)
         self.stored_cal = None
         self.ext_cal = None             # extruder calibration measured by the printer host (JOB_CAL)
+        self.load_blocked = None        # the tip push did not come out of the P3: message, waiting for the user
         self.cal_expect = None          # calibration: where the colour change is expected (JOB_CAL EXPECT=)
         self.cal_run = None             # calibration: what the scale step needs, the lengths saved (JOB_CAL SCALE_MAX=)
         self.cal_hotend = None          # calibration: suggested length extruder -> nozzle
@@ -492,6 +499,37 @@ class P3Job:
             return self.sp._sync(dist, speed, cond)
         finally:
             self.feed_run = None
+    def _push_checked(self, dist, speed):
+        # the tip towards the extruder: the encoder at the P3's outlet has to count what the drives push. If the
+        # path is blocked (old filament in the tube or the extruder), the string piles up in the buffer instead:
+        # take that back, wait for the user (JOB_LOAD_CONTINUE). Returns the mm the tip moved.
+        enc, inp = self.inp.encoder, self.inp
+        e0 = self._enc()
+        lag = self.load_hysteresis + 0.3 * speed        # (the encoder reports a little late: more at speed)
+        cond = lambda: inp.flow_pos is not None and inp.flow_pos() - (enc.get_position() - e0) > lag
+        moved, at = self._feed(dist, speed, cond)
+        out = self._enc() - e0
+        if moved - out <= self.load_hysteresis:
+            return out
+        excess = moved - out
+        logging.info("p3_job: tip push blocked: drives %.1f mm, encoder %.1f mm", moved, out)
+        self.inp.busy = self.cur + 1
+        self.sp._sync(-excess, self.tip_back_speed)
+        inp._settle()
+        self.inp.busy = 0
+        self.load_blocked = ("filament path blocked %.0f mm past the P3 (old filament?): unload it at the printer,"
+                             " plug the tube back in, then Continue" % (self._enc(),))
+        self._set('blocked', self.load_blocked)
+        while self.load_blocked is not None:
+            self._check_stop()
+            self._sleep(0.2)
+        self._set('push', 'tip %.0f mm past the encoder' % (self.load_out_job,))
+        return out
+    cmd_JOB_LOAD_CONTINUE_help = "The blocked filament path is clear again: go on pushing the tip"
+    def cmd_JOB_LOAD_CONTINUE(self, gcmd):
+        if self.load_blocked is None:
+            raise gcmd.error("JOB_LOAD_CONTINUE: nothing waits")
+        self.load_blocked = None
     def _max_event(self, head0, at, seen, moved=None):
         # buffer_max rose at head0 + at: new level reference, and a calibration point if the print runs.
         # Seen only after the move ended (at == moved): the edge was somewhere in the deceleration, not
@@ -987,7 +1025,12 @@ class P3Job:
                 else:
                     self._set('push', 'tip %.0f mm past the encoder' % (self.load_out_job,))
                     if dist > 0.05:
-                        self._feed(dist, self.feed_speed)
+                        # fast up to load_check_length before the stop, then slowly; the encoder checks both
+                        zone = ph[1] - self.load_check_length
+                        d = min(dist, zone) if zone > 0.5 else dist
+                        v = self.feed_speed if zone > 0.5 else min(self.load_check_speed, self.feed_speed)
+                        if self._push_checked(d, v) < d - 0.05 or d < dist - 0.05:
+                            continue
                     if R is None or R >= ph[1]:
                         self.state = 'loading'
                         self._set('loading', 'waiting for the printer to load')
@@ -1863,6 +1906,7 @@ class P3Job:
             else:
                 margin = 999.
         return {
+            'load_blocked': self.load_blocked,
             'scale_review': None if self.scale_review is None else {
                 k: self.scale_review[k] for k in ('new', 'old', 'n')},
             'state': self.state, 'step': self.step, 'message': self.message, 'error': self.error,
