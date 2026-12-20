@@ -7,6 +7,11 @@
 # events and publishes them in its status (for a screen program polling
 # Moonraker) and as an event for other host modules.
 #
+# touch_min_a, touch_min_b: raw readings below them are no touch (checked in the MCU). Separate from the
+# calibration (min_a ... max_b, scaling only): an untouched panel reads a ~4500-5250, b ~5450-6300 (measured
+# 2026-12-20), a calibration may well end below that.
+# ignore_zones: rectangles x0, y0, x1, y1 in pixels, one per line: a position inside counts as not touched.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 
@@ -29,6 +34,8 @@ class P3Touch:
         self.max_a = config.getint('max_a', 61750, minval=0, maxval=65535)
         self.min_b = config.getint('min_b', 7000, minval=0, maxval=65535)
         self.max_b = config.getint('max_b', 58000, minval=0, maxval=65535)
+        self.touch_min_a = config.getint('touch_min_a', 3750, minval=0, maxval=65535)
+        self.touch_min_b = config.getint('touch_min_b', 7000, minval=0, maxval=65535)
         self.width = config.getint('width', 800, minval=2)
         self.height = config.getint('height', 480, minval=2)
         self.max_pressure = config.getint('max_pressure', 800, minval=1)
@@ -36,6 +43,11 @@ class P3Touch:
         self.invert_y = config.getboolean('invert_y', False)
         # swap_xy: raw a gives y and raw b gives x (panel turned against the screen)
         self.swap_xy = config.getboolean('swap_xy', False)
+        self.ignore_zones = config.getlists('ignore_zones', (), seps=(',', '\n'), count=4, parser=int)
+        for x0, y0, x1, y1 in self.ignore_zones:
+            if x0 > x1 or y0 > y1:
+                raise config.error("p3_touch: ignore_zones: %d, %d, %d, %d is not x0, y0, x1, y1"
+                                   % (x0, y0, x1, y1))
         self.long_press = config.getfloat('long_press_time', 0.8, above=0.1)
         self.max_events = config.getint('history', 16, minval=1)
         self.oid = None
@@ -63,7 +75,7 @@ class P3Touch:
             "config_resistive_touch oid=%d a1_pin=%s a2_pin=%s b1_pin=%s"
             " b2_pin=%s min_a=%d min_b=%d" % (
                 self.oid, self.pins[0], self.pins[1], self.pins[2],
-                self.pins[3], self.min_a, self.min_b))
+                self.pins[3], self.touch_min_a, self.touch_min_b))
         clock = self.mcu.get_query_slot(self.oid)
         rest_ticks = self.mcu.seconds_to_clock(1. / self.rate)
         self.mcu.add_config_cmd(
@@ -88,6 +100,8 @@ class P3Touch:
         if self.invert_y:
             y = self.height - 1 - y
         return x, y
+    def _ignored(self, x, y):
+        return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in self.ignore_zones)
     def _handle_state(self, params):
         a, b, z = params['a'], params['b'], params['z']
         t = params['#receive_time']
@@ -111,7 +125,10 @@ class P3Touch:
         self.last_report = eventtime
         down = z < self.max_pressure
         if down:
-            self.x, self.y = self._scale(a, b)
+            x, y = self._scale(a, b)
+            down = not self._ignored(x, y)
+        if down:
+            self.x, self.y = x, y
             if not self.pressed:
                 self.raw_sum = [0, 0, 0]
             self.raw_sum[0] += a
@@ -143,7 +160,7 @@ class P3Touch:
         return eventtime + 0.05
     def get_status(self, eventtime):
         return {'pressed': self.pressed, 'x': self.x, 'y': self.y,
-                'raw': list(self.raw), 'seq': self.seq,
+                'touch_min': [self.touch_min_a, self.touch_min_b], 'raw': list(self.raw), 'seq': self.seq,
                 'events': list(self.events)}
     cmd_TOUCH_STATUS_help = "Report the touch panel state and raw values"
     def cmd_TOUCH_STATUS(self, gcmd):
