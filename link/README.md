@@ -157,13 +157,16 @@ are requests in the P3 status, `JOB_REQUEST`, answered on the screen):
    buffer loop shortens first). *Grab test*: the extruder moves -1 / +1 mm (FORCE_MOVE when the nozzle is cold,
    `[force_move]` in p3_host.cfg) and the screen shows what the encoder saw; then *Gripped* -> **offset 1: P3
    outlet -> extruder** with the first extrusion.
-6. **Heat the nozzle** (button), extrude to the nozzle (-10 / -2 / +2 / +10 / +50; 3 mm (`feed_keep`) always
+6. **Length extruder -> nozzle**, then *Heat and extrude* (see below); the last mm to the nozzle by hand (-10 / -2 / +2 / +10 / +50; 3 mm (`feed_keep`) always
    stay in the gears). The P3 keeps the buffer 30 mm below full meanwhile (`load_reserve`, both ways: it
    takes back what -10 / -2 push into it; only once gripped: with a free tip a refill would push the tip out).
 7. **Colour changed** when the colour changes from input A to input B at the nozzle (the joint; the screen
    shows how far it is past the P3 encoder) -> **offset 2: extruder -> nozzle**. Then the **scale**: the printer extrudes slowly (3
    mm/s, 500 ... 900 mm) while the P3 takes buffer_min references; the P3 cuts the filament off (no retraction). Offsets
    and scale are saved (Moonraker database).
+In step 6 the screen asks for the length from the extruder gears to the nozzle; *Heat and extrude* heats and
+extrudes by itself to `cal_margin` (10) mm before the point where the colour change is expected, in short moves
+checked on the P3 encoder. Step 7 shows that point with the range of +- `cal_margin`: from there by hand.
 Only the two lengths (tube or hotend changed): Menu -> *Extruder calibration*, with **one filament and no
 splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 5 and 6
 as above, with the filament tip itself at the gears and at the nozzle. The result (tube: P3 encoder ->

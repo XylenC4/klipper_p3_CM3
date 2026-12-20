@@ -174,6 +174,11 @@ LW_EXT = [(-10, (24, 304, 92, 376)), (-2, (98, 304, 166, 376)), (2, (172, 304, 2
           (10, (246, 304, 314, 376)), (50, (320, 304, 388, 376))]
 LW_DONE = (396, 304, 556, 376)
 LW_HEAT = (24, 202, 300, 266)
+LW_LEN = [(mm, r) for mm, (_, r) in zip((-100, -10, -1, 1, 10, 100), LW_P3)]     # step 6: length extruder -> nozzle
+LW_LEN_RANGE = (20, 1500)
+LW_GO = (24, 304, 556, 376)                # step 6: heat and extrude to just before the colour change
+LW_BAR = (24, 206, W - 24, 240)            # step 7: where the colour change is expected, +- LW_BAR_MM
+LW_BAR_MM = 30.
 LW_GRIP = (172, 304, 556, 376)             # step 5: Gripped (right of the grab test -1 / +1)              # step 6: heat the nozzle (P3 row is not needed any more)
 # printer link calibration wizard (before the job): filament type, purge, splice settings, tube length
 CW_MATS = [('PLA', 210), ('PETG', 240), ('ABS', 250), ('ASA', 255)]
@@ -376,6 +381,7 @@ class Screen:
         self.cw = {'step': 'mat', 'a': 1, 'b': 2, 'mat': 'PLA', 'temp': 210, 'tube': 550,
                    'heat': 0., 'compression': 0., 'cooling': 0.}
         self.ec = {'input': None, 'tube': None, 'mat': 0, 'ok': False}      # extruder calibration page
+        self.lw_hotend = None               # calibration step 6: length extruder -> nozzle set by the user
         self.lw_enc = None                  # grab test: encoder when the last extruder +-1 mm was sent
         self.cal_points = []
         self.cal_result = None              # (cfg, errs) or error text
@@ -2288,8 +2294,23 @@ class Screen:
         return self.cw['temp']
     def request(self, line, label):
         self.run('JOB_REQUEST ' + line, label)
+    def lw_is_cal(self, j):
+        return j.get('name') in ('calibration', 'extruder_cal')
+    def lw_ask_length(self, j):
+        # calibration step 6: gripped, the length extruder -> nozzle not sent yet
+        return self.lw_is_cal(j) and bool(j.get('gripped')) and not j.get('cal_expect')
+    def lw_length(self, j):
+        v = self.lw_hotend if self.lw_hotend is not None else j.get('cal_hotend') or 140.
+        return max(LW_LEN_RANGE[0], min(LW_LEN_RANGE[1], int(round(v))))
+    def lw_rest(self, j):
+        # mm until the colour change (one filament: the tip) is expected at the nozzle, < 0: past it
+        ex, enc = j.get('cal_expect'), j.get('encoder')
+        jc = 0. if j.get('name') == 'extruder_cal' else (j.get('joint_c') or [None])[0]
+        return None if not ex or enc is None or jc is None else ex['path'] - (enc - jc)
     def touch_wizard(self, x, y):
         j = self.job()
+        if not j.get('gripped'):
+            self.lw_hotend = None           # a new calibration starts with the suggestion
         if self.ecal_result():
             for r, a, label in ((JOB_LEFT, 'cal_save', 'save'), (LW_DONE, 'cal_discard', 'discard')):
                 if inside(r, x, y) and not j.get('requests'):
@@ -2311,13 +2332,27 @@ class Screen:
                 self.run('JOB_FEED GRIPPED=1', 'gripped')
                 return True
             return False
+        if self.lw_ask_length(j):
+            for mm, r in LW_LEN:
+                if inside(r, x, y):
+                    self.lw_hotend = max(LW_LEN_RANGE[0], min(LW_LEN_RANGE[1], self.lw_length(j) + mm))
+                    return True
+            if inside(LW_GO, x, y):
+                if not j.get('requests'):
+                    self.request('ACTION=to_color HOTEND=%d TEMP=%d' % (self.lw_length(j), self.wizard_temp()),
+                                 'heat and extrude')
+                return True
+            return False
         # 6 / 7: heat, extruder to the nozzle (the P3 keeps the buffer full), colour changed / loaded
-        if inside(LW_HEAT, x, y):
+        ex = j.get('cal_expect')
+        if inside(LW_HEAT, x, y) and not (ex and (ex.get('auto') or self.nozzle_hot())):
             self.request('ACTION=heat TEMP=%d' % (self.wizard_temp(),), 'heat')
             return True
         for mm, r in LW_EXT:
             if inside(r, x, y):
-                if not self.nozzle_hot():
+                if ex and ex.get('auto'):
+                    self.message = 'wait: the printer still extrudes by itself'
+                elif not self.nozzle_hot():
                     self.message = 'heat the nozzle first'
                 else:
                     self.request('ACTION=extrude LENGTH=%d' % (mm,), 'extruder %+d mm' % (mm,))
@@ -2336,12 +2371,15 @@ class Screen:
         single = j.get('name') == 'extruder_cal'
         enc = j.get('encoder')
         gripped = j.get('gripped')
+        ask, ex, rest = self.lw_ask_length(j), j.get('cal_expect'), self.lw_rest(j)
         if not gripped:
             step = '5  Move the filament to the extruder gears'
+        elif ask:
+            step = '6  Length from the extruder to the nozzle: %d mm' % (self.lw_length(j),)
         elif cal:
-            step = '6  Extrude until the colour changes %s at the nozzle' % (self.joint_inputs(j),)
+            step = '7  Extrude until the colour changes %s at the nozzle' % (self.joint_inputs(j),)
         elif single:
-            step = '6  Extrude until the filament comes out of the nozzle'
+            step = '7  Extrude until the filament comes out of the nozzle'
         else:
             step = '6  Extrude until the filament is at the nozzle'
         d.text((24, 88), step, font=self.f_mid, fill=FG)
@@ -2361,6 +2399,8 @@ class Screen:
             if cal and jc is not None and enc is not None:
                 info = 'joint %.0f mm past the P3 encoder' % (enc - jc,)
             info = self.nozzle_text() + ('' if not info else ' - ' + info)
+        if ask:
+            info = 'from the extruder gears through tube and hotend to the nozzle tip'
         d.text((24, 124), info[:66], font=self.f_small, fill=DIM)
         ans = j.get('request_msg') or ''
         if j.get('requests'):
@@ -2380,13 +2420,53 @@ class Screen:
                 self.button(d, LW_EXT[k][1], '%+d' % (mm,), (150, 90, 30) if mm < 0 else ACC)
             self.button(d, LW_GRIP, 'Gripped', (40, 140, 70))
             return
+        if ask:
+            for mm, r in LW_LEN:
+                self.button(d, r, '%+d' % (mm,), ACC if mm > 0 else (150, 90, 30))
+            d.text((24, 278), 'stops just before the %s is expected; keep the nozzle clear'
+                   % ('filament' if single else 'colour change',), font=self.f_small, fill=DIM)
+            self.button(d, LW_GO, 'Heat to %d C and extrude' % (self.wizard_temp(),), (40, 140, 70))
+            return
         hot = self.nozzle_hot()
+        auto = bool(ex and ex.get('auto'))
+        if rest is not None and (hot or auto):
+            self.draw_expect(d, ex, rest, hot)
+            for mm, r in LW_EXT:
+                self.button(d, r, '%+d' % (mm,), (60, 60, 66) if auto or not hot else (ACC if mm > 0 else (150, 90, 30)))
+            self.button(d, LW_DONE, 'Colour changed' if cal else 'At the nozzle', (40, 140, 70))
+            return
         self.button(d, LW_HEAT, 'Heat nozzle %d C' % (self.wizard_temp(),), (60, 60, 66) if hot else (190, 90, 30))
         d.text((320, 222), 'the P3 keeps the buffer 30 mm below full', font=self.f_small, fill=DIM)
         d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
         for mm, r in LW_EXT:
             self.button(d, r, '%+d' % (mm,), (60, 60, 66) if not hot else (ACC if mm > 0 else (150, 90, 30)))
         self.button(d, LW_DONE, 'Colour changed' if cal else 'At the nozzle' if single else 'Loaded', (40, 140, 70))
+    def draw_expect(self, d, ex, rest, hot):
+        # how far the colour change (the tip) is from the point where it is expected; green: +- the margin
+        x0, y0, x1, y1 = LW_BAR
+        mid, px = (x0 + x1) / 2., (x1 - x0) / 2. / LW_BAR_MM
+        m = ex.get('margin') or 0.
+        if ex.get('auto'):
+            txt, col = ('extruding by itself, %.0f mm to go' % (max(0., rest - m),) if hot else
+                        'heating, then extrudes by itself'), (250, 200, 50)
+        elif rest > m + 1.:
+            txt, col = 'expected in %.0f mm' % (rest,), FG
+        elif rest >= -m:
+            txt, col = 'expected now (%s): extrude in small steps' % (
+                'in %.0f mm' % (rest,) if rest >= 0.5 else '%.0f mm past' % (-rest,) if rest <= -0.5 else 'here',), \
+                (120, 220, 120)
+        else:
+            txt, col = '%.0f mm past the expected range: was the length right?' % (-rest - m,), (240, 110, 110)
+        d.text((x0, 176), txt, font=self.f_small, fill=col)
+        d.rounded_rectangle(LW_BAR, radius=8, fill=(44, 46, 54))
+        d.rectangle((mid - m * px, y0, mid + m * px, y1), fill=(40, 110, 60))
+        d.line((mid, y0, mid, y1), fill=(220, 220, 220), width=3)
+        x = min(x1 - 6., max(x0 + 6., mid - rest * px))
+        d.rectangle((x - 5, y0 - 6, x + 5, y1 + 6), fill=(250, 200, 50))
+        for mm, t in ((-LW_BAR_MM, '-%d mm' % LW_BAR_MM), (-m, '-%d' % m), (0., 'expected'), (m, '+%d' % m),
+                      (LW_BAR_MM, '+%d mm' % LW_BAR_MM)):
+            w = d.textlength(t, font=self.f_small)
+            d.text((min(x1 - w, max(x0, mid + mm * px - w / 2.)), y1 + 8), t, font=self.f_small, fill=DIM)
     # printer link calibration wizard: 1 filament type and inputs, 2 splice settings, 3 tube length; then the job
     # (4 push to the tube end, 5 gears, 6 heat + extrude to the nozzle, 7 colour changed) on the job page
     def cw_inputs(self):

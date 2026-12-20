@@ -63,7 +63,7 @@ print('  both calibrated -> the print starts')
 b = apply('done'); assert b != a
 c.on_p3_status(dict(job.get_status(0.), state='running'), 1.); assert c.calibrated()
 c.state = 'done'; c.on_p3_status(job.get_status(0.), 2.)
-assert store == {'scale': 0.98} and not c.calibrated() and c.status()['calibrated'] is False, store
+assert store == {'scale': 0.98, 'last_hotend': 100.} and not c.calibrated() and c.status()['calibrated'] is False, store
 assert sum('is reset' in m for m in c.msgs) == 1, c.msgs
 c.on_p3_status(job.get_status(0.), 3.); assert sum('is reset' in m for m in c.msgs) == 1
 n = len(starts(c)); refused(lambda: c.on_print_start(lines, 4.), 'link is not calibrated'); assert len(starts(c)) == n

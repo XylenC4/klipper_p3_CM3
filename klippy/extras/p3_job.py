@@ -205,6 +205,8 @@ class P3Job:
         self.end_out_job = self.end_out
         self.stored_cal = None
         self.ext_cal = None             # extruder calibration measured by the printer host (JOB_CAL)
+        self.cal_expect = None          # calibration: where the colour change is expected (JOB_CAL EXPECT=)
+        self.cal_hotend = None          # calibration: suggested length extruder -> nozzle
         self.shift = 0.
     # stop request from the screen while the job moves something
     def _touch(self, ev):
@@ -1107,6 +1109,7 @@ class P3Job:
         # the printer's stored calibration (encoder -> extruder gears / -> nozzle), shown while loading by hand
         te = gcmd.get_float('TO_EXTRUDER', None, minval=0., maxval=5000.)
         pa = gcmd.get_float('PATH', None, minval=0., maxval=5000.)
+        self.cal_hotend = gcmd.get_float('HOTEND', None, minval=0., maxval=5000.)
         self.stored_cal = None if te is None or pa is None else {'to_extruder': te, 'path': pa}
         err = self._check_plan()
         if err is not None:
@@ -1189,10 +1192,12 @@ class P3Job:
         self.push_extra += length
     REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'loaded': (), 'heat': ('TEMP',),
                 'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL'),
-                'extruder_cal': ('A', 'LOAD_OUT', 'MATERIAL'), 'cal_save': (), 'cal_discard': ()}
+                'extruder_cal': ('A', 'LOAD_OUT', 'MATERIAL'), 'cal_save': (), 'cal_discard': (),
+                'to_color': ('HOTEND', 'TEMP')}
     cmd_JOB_REQUEST_help = "Screen wizard -> printer host: JOB_REQUEST ACTION=extrude|grab_test LENGTH=<mm> | color_seen |" \
                            " loaded | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL= |" \
-                           " extruder_cal A= LOAD_OUT= MATERIAL= | cal_save | cal_discard"
+                           " extruder_cal A= LOAD_OUT= MATERIAL= | cal_save | cal_discard |" \
+                           " to_color HOTEND=<mm extruder -> nozzle> TEMP="
     def cmd_JOB_REQUEST(self, gcmd):
         action = gcmd.get('ACTION').lower()
         if action not in self.REQUESTS:
@@ -1223,13 +1228,19 @@ class P3Job:
         self.req_msg = gcmd.get('MSG', '')
     cmd_JOB_CAL_help = "Extruder calibration result from the printer host, for the screen: JOB_CAL TO_EXTRUDER=<mm>" \
                        " PATH=<mm> [OLD_TO_EXTRUDER=<mm> OLD_PATH=<mm>] (waits for save / discard) |" \
-                       " JOB_CAL STATE=saved|discarded"
+                       " JOB_CAL STATE=saved|discarded | JOB_CAL EXPECT=<mm encoder -> nozzle> MARGIN=<mm>" \
+                       " AUTO=0|1 (where the colour change is expected; AUTO=1: the printer extrudes by itself)"
     def cmd_JOB_CAL(self, gcmd):
         st = gcmd.get('STATE', '')
         if st:
             if self.ext_cal is None or st not in ('saved', 'discarded'):
                 raise gcmd.error("JOB_CAL: no result, or STATE not saved / discarded")
             self.ext_cal = dict(self.ext_cal, state=st)
+            return
+        ex = gcmd.get_float('EXPECT', None, minval=0., maxval=9000.)
+        if ex is not None:
+            self.cal_expect = {'path': ex, 'margin': gcmd.get_float('MARGIN', 10., minval=0., maxval=100.),
+                               'auto': bool(gcmd.get_int('AUTO', 0))}
             return
         te = gcmd.get_float('TO_EXTRUDER', minval=0., maxval=5000.)
         pa = gcmd.get_float('PATH', minval=te, maxval=5000.)
@@ -1643,7 +1654,7 @@ class P3Job:
             'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
             'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
-            'ext_cal': self.ext_cal,
+            'ext_cal': self.ext_cal, 'cal_expect': self.cal_expect, 'cal_hotend': self.cal_hotend,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,

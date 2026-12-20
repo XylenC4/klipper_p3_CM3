@@ -50,6 +50,9 @@ DEFAULTS = {
     'p3_timeout': 10.,          # s without P3 status: pause
     'anchor_threshold': 1.0,    # mm: tool change position differs more -> JOB_SHIFT
     'cal_first': 200., 'cal_second': 400., 'cal_load_out': 100.,
+    # calibration: the user enters the length extruder -> nozzle, the printer extrudes by itself to cal_margin mm
+    # before the point where the colour change is expected; the screen shows that point +- cal_margin
+    'cal_margin': 10., 'cal_hotend': 140.,      # mm; cal_hotend: first suggestion for the length
     # end of the calibration (nozzle hot, over the purge spot): the printer purges this slowly while the P3 cuts
     # and pushes the cut piece out of its drive (the buffer never fills up)
     'cutoff_purge': 160., 'cutoff_purge_speed': 3.,
@@ -289,6 +292,7 @@ class Core:
         if pid is None or self.state not in ('idle', 'done', 'error', 'cancelled'):
             return                          # no full status yet, or a job runs
         if self.calibrated() and (not pid or self.store.get('path_cal_id') != pid):
+            self.store['last_hotend'] = round(self.store['path'] - self.store['to_extruder'], 1)
             for k in ('to_extruder', 'path', 'path_cal_id'):
                 self.store.pop(k, None)
             self._msg('P3: new path calibration, the printer link calibration is reset: calibrate it again before'
@@ -617,7 +621,8 @@ class Core:
         self._reset()
         self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f,%d:%.1f LAST=1' % (a, self.cfg['cal_first'], b, self.cfg['cal_second']))
         # END_OUT=0: no last cut, the scale step runs past the plan; the cut-off follows with a purge
-        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=calibration' % (load_out or self.cfg['cal_load_out'],)
+        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=calibration HOTEND=%.1f' % (
+            load_out or self.cfg['cal_load_out'], self._hotend_guess())
         if material:
             m = ''.join(c for c in str(material) if c.isalnum())[:12] or 'PLA'
             line += ' MATERIALS=%d:%s,%d:%s' % (a, m, b, m)
@@ -635,12 +640,18 @@ class Core:
             raise RuntimeError(missing)
         self._reset()
         self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f LAST=1' % (a, self.cfg['cal_first'] + self.cfg['cal_second']))
-        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=extruder_cal' % (load_out or self.cfg['cal_load_out'],)
+        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=extruder_cal HOTEND=%.1f' % (
+            load_out or self.cfg['cal_load_out'], self._hotend_guess())
         m = ''.join(c for c in str(material or '') if c.isalnum())[:12] or 'PLA'
         self._p3(line + ' MATERIALS=%d:%s' % (a, m))
         self.state = 'cal_prepare'
         self.cal = {'a': a, 'single': True, 'fed': 0., 'path_cal_id': self._job().get('path_cal_id')}
         self._msg('P3 extruder calibration: the P3 feeds input %d towards the extruder' % (a,))
+    def _hotend_guess(self):
+        # extruder -> nozzle to suggest on the screen: the stored or last measured one
+        if self.calibrated():
+            return self.store['path'] - self.store['to_extruder']
+        return self.store.get('last_hotend') or self.cfg['cal_hotend']
     def _cal_result(self, save):
         if self.state != 'cal_confirm':
             raise RuntimeError('no calibration result to save')
@@ -689,11 +700,69 @@ class Core:
                 d.pop(0)()
             except RuntimeError as e:
                 self._msg('P3: %s' % (e,))
+        if self.cal.get('auto') and not d and self.state == 'cal_wait' and self._settled():
+            self._tick_to_color()
+    # ---- calibration: by itself to just before the expected colour change
+    def cmd_to_color(self, hotend, temp=None):
+        if self.state != 'cal_wait':
+            raise RuntimeError('only during the calibration')
+        if self.cal.get('auto'):
+            raise RuntimeError('the printer already extrudes by itself')
+        if not self.cfg['cal_margin'] < hotend <= 3000.:
+            raise RuntimeError('length extruder -> nozzle %.0f mm: more than %.0f mm needed'
+                               % (hotend, self.cfg['cal_margin']))
+        if temp:
+            mn = self.pr.get('min_extrude') or 170.
+            if not mn <= temp <= 300.:
+                raise RuntimeError('nozzle %.0f C: outside %.0f ... 300 C' % (temp, mn))
+            self._printer('M104 S%.0f' % (temp,))
+        else:
+            self._hot('extrude')
+        def run():
+            self._grip()
+            self.cal['expect'] = self.cal['to_extruder'] + hotend
+            self.cal['auto'] = {'e': 0., 'enc': self._job().get('encoder')}
+            self._send_expect()
+        self._cal_do('extruding to the expected colour change', run)
+    def _send_expect(self):
+        self._p3('JOB_CAL EXPECT=%.1f MARGIN=%.1f AUTO=%d'
+                 % (self.cal['expect'], self.cfg['cal_margin'], 1 if self.cal.get('auto') else 0))
+    def _stop_auto(self, msg=None):
+        if self.cal.pop('auto', None) is not None:
+            self._send_expect()
+        if msg:
+            self._msg(msg)
+    def _tick_to_color(self):
+        # short moves, each from a settled P3 encoder reading: the printer's E scale does not matter
+        tgt, temp = self.pr.get('target'), self.pr.get('temp')
+        if tgt is not None and (tgt < (self.pr.get('min_extrude') or 170.)
+                                or (temp is not None and temp < tgt - self.cfg['hot_margin'])):
+            return                          # still heating
+        a, j = self.cal['auto'], self._job()
+        enc = j.get('encoder')
+        jc = 0. if self.cal.get('single') else (j.get('joint_c') or [None])[0]
+        if enc is None or jc is None:
+            return
+        if a['e'] >= 20. and enc - a['enc'] < 0.5 * a['e']:
+            self._stop_auto('!! P3 calibration: the extruder does not pull the filament (%.0f mm extruded, the P3'
+                            ' encoder moved %.0f mm): go on by hand' % (a['e'], enc - a['enc']))
+            return
+        rest = self.cal['expect'] - (enc - jc) - self.cfg['cal_margin']
+        if rest < 0.5:
+            self._stop_auto('P3 calibration: %.0f mm before the expected %s, go on by hand'
+                            % (rest + self.cfg['cal_margin'],
+                               'nozzle' if self.cal.get('single') else 'colour change'))
+            return
+        step = min(rest, 25. if rest > 50. else 10.)
+        a['e'] += step
+        self._feed(step)
     def cmd_feed(self, length):
         # the printer's extruder feeds (length > 0) or retracts (< 0: back to the colour change after an overshoot;
         # the filament stays feed_keep mm in the gears)
         if self.state != 'cal_wait':
             raise RuntimeError("SPLICER_FEED: only during SPLICER_CALIBRATE")
+        if self.cal.get('auto'):
+            raise RuntimeError('wait: the printer still extrudes by itself')
         self._hot('SPLICER_FEED')
         if length < 0:
             self._check_back(self.cal['fed'] + sum(self.cal.get('pending_feed', [])), length)
@@ -706,15 +775,17 @@ class Core:
         if fed + length < self.cfg['feed_keep'] - 1e-6:
             raise RuntimeError("SPLICER_FEED: %.0f mm extruded so far, at most %.0f mm back (%.0f mm stay in the"
                                " extruder)" % (fed, max(0., fed - self.cfg['feed_keep']), self.cfg['feed_keep']))
-    def _feed(self, length):
-        if length < 0 and 'to_extruder' not in self.cal:
-            raise RuntimeError("SPLICER_FEED: nothing extruded yet")
+    def _grip(self):
         if 'to_extruder' not in self.cal:
             enc = self._job().get('encoder')
             if enc is None:
                 raise RuntimeError("SPLICER_FEED: no encoder position from the P3")
             self.cal['to_extruder'] = enc          # the tip sits at the extruder gears now
             self._p3('JOB_FEED GRIPPED=1')         # the P3 refuses retracting from now on
+    def _feed(self, length):
+        if length < 0 and 'to_extruder' not in self.cal:
+            raise RuntimeError("SPLICER_FEED: nothing extruded yet")
+        self._grip()
         self._printer('SAVE_GCODE_STATE NAME=P3_HOST')
         self._printer('M83')
         self._printer('G1 E%.2f F%d' % (length, 300))
@@ -724,6 +795,7 @@ class Core:
     def cmd_color_seen(self):
         if self.state != 'cal_wait' or ('to_extruder' not in self.cal and not self.cal.get('defer')):
             raise RuntimeError("SPLICER_COLOR_SEEN: feed with SPLICER_FEED first")
+        self._stop_auto()                          # seen earlier than expected: no further move
         self._cal_do('SPLICER_COLOR_SEEN', self._color_seen)
     def _color_seen(self):
         if 'to_extruder' not in self.cal:
@@ -752,6 +824,10 @@ class Core:
         self.store['path'] = round(path, 1)
         self.store['to_extruder'] = round(self.cal['to_extruder'], 1)
         self.store['path_cal_id'] = self.cal['path_cal_id']
+        if self.cal.get('expect') and abs(path - self.cal['expect']) > self.cfg['cal_margin']:
+            self._msg('P3 calibration: the colour change came %+.0f mm from the expected point (length extruder ->'
+                      ' nozzle %.0f mm): check that length if it is not right' % (
+                          path - self.cal['expect'], path - self.cal['to_extruder']))
         self._p3('JOB_LOADED PATH=%.2f' % (path,))
         self.cal['e0'] = self.pr.get('live_e', 0.)
         self.cal['e'] = 0.
@@ -928,6 +1004,9 @@ class Core:
                 raise RuntimeError('the printer prints: no calibration now')
             self.cmd_extruder_cal(int(params['a']), load_out=params.get('load_out'), material=params.get('material'))
             return 'calibration started: the P3 feeds the filament'
+        if action == 'to_color':
+            self.cmd_to_color(float(params.get('hotend') or 0.), params.get('temp'))
+            return 'heats, then extrudes by itself'
         if action in ('cal_save', 'cal_discard'):
             self._cal_result(action == 'cal_save')
             return 'saved: cutting off' if action == 'cal_save' else 'discarded: cutting off'
