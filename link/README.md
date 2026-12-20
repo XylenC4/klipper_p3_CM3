@@ -148,27 +148,26 @@ port: 80
 ### First start-up (manual, once per printer)
 On the P3 screen: Menu -> *Printer link calibration* (the printer host carries out the printer actions; they
 are requests in the P3 status, `JOB_REQUEST`, answered on the screen):
-1. **Filament type** of both inputs (PLA 210 / PETG 240 / ABS 250 / ASA 255; nozzle temperature of step 6,
+1. **Filament type** of both inputs (PLA 210 / PETG 240 / ABS 250 / ASA 255; nozzle temperature of step 5,
    material pair of step 2) and the two inputs (clearly different colours).
 2. **Splice settings** for that material pair (heat / compression / cooling offsets, `JOB_SPLICE_SETTINGS`).
-3. **Tube length** P3 -> extruder (estimate).
-4. The P3 splices the colour change and **pushes the filament to 50 mm before the tube end**.
-5. **To the extruder gears** by hand: P3 push / back (back retracts until the encoder sees the tip move: the
-   buffer loop shortens first). *Grab test*: the extruder moves -1 / +1 mm (FORCE_MOVE when the nozzle is cold,
-   `[force_move]` in p3_host.cfg) and the screen shows what the encoder saw; then *Gripped* -> **offset 1: P3
-   outlet -> extruder** with the first extrusion.
-6. **Length extruder -> nozzle**, then *Heat and extrude* (see below); the last mm to the nozzle by hand (-10 / -2 / +2 / +10 / +50; 3 mm (`feed_keep`) always
-   stay in the gears). The P3 keeps the buffer 30 mm below full meanwhile (`load_reserve`, both ways: it
-   takes back what -10 / -2 push into it; only once gripped: with a free tip a refill would push the tip out).
-7. **Colour changed** when the colour changes from input A to input B at the nozzle (the joint; the screen
+3. The P3 splices the colour change: the first piece is as short as it can splice (`first_min`, ~142 mm) + 5 mm
+   (`cal_first_margin`). Then it feeds the tip **just out of its outlet** (`cal_load_out`, 100 mm past the encoder).
+4. **To the extruder gears** by hand: P3 push / back, +200 and +100 for the tube (back retracts until the encoder
+   sees the tip move: the buffer loop shortens first). *Grab test*: the extruder moves -1 / +1 mm (FORCE_MOVE when
+   the nozzle is cold, `[force_move]` in p3_host.cfg) and the screen shows what the encoder saw; then *Gripped* ->
+   **offset 1: P3 encoder -> extruder**.
+5. **Length extruder -> nozzle**: set it, then *Heat and extrude* heats and extrudes by itself to `cal_margin` (10)
+   mm before the point where the colour change is expected, in short moves checked on the P3 encoder. The P3 keeps
+   the buffer 30 mm below full meanwhile (`load_reserve`, both ways; only once gripped: with a free tip a refill
+   would push the tip out).
+6. **Colour changed**: the bar shows the expected point +- `cal_margin`; by hand from there (-10 / -2 / +2 / +10 /
+   +50; 3 mm (`feed_keep`) always stay in the gears), confirm when the colour changes from input A to input B at the nozzle (the joint; the screen
    shows how far it is past the P3 encoder) -> **offset 2: extruder -> nozzle**. Then the **scale**: the printer extrudes slowly (3
    mm/s, 500 ... 900 mm) while the P3 takes buffer_min references; the P3 cuts the filament off (no retraction). Offsets
    and scale are saved (Moonraker database).
-In step 6 the screen asks for the length from the extruder gears to the nozzle; *Heat and extrude* heats and
-extrudes by itself to `cal_margin` (10) mm before the point where the colour change is expected, in short moves
-checked on the P3 encoder. Step 7 shows that point with the range of +- `cal_margin`: from there by hand.
 Only the two lengths (tube or hotend changed): Menu -> *Extruder calibration*, with **one filament and no
-splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 5 and 6
+splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 4 to 6
 as above, with the filament tip itself at the gears and at the nozzle. The result (tube: P3 encoder ->
 extruder; hotend: extruder -> nozzle) is shown next to the stored values and kept only with *Save*; the scale
 stays. Then the P3 cuts off and the printer purges 160 mm.

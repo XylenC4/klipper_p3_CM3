@@ -11,15 +11,15 @@ exec(compile(open(os.path.join(SIM, 'sim_e2e.py')).read().split('# ---- scenario
 P, OUT, job, G, W, hostcore = (g[k] for k in ('P', 'OUT', 'job', 'G', 'W', 'hostcore'))
 GEAR, NOZZLE = g['P_GEAR'], P.P_EN
 
-def run(single, hotend, a_true, early=False):
-    store = {}
+def run(single, hotend, a_true, early=False, store=None):
+    store = {} if store is None else store
     drv = g['setup'](['G28'], store=store, a_true=a_true)
     core, PR = g['HOST'].core, g['PR']
     PR.idx = 1
     if single:
         job.cmd_JOB_REQUEST(G(ACTION='extruder_cal', A=2, LOAD_OUT=GEAR - 50., MATERIAL='PLA'))
     else:
-        job.cmd_JOB_REQUEST(G(ACTION='calibrate', A=1, B=2, LOAD_OUT=GEAR - 50., MATERIAL='PLA'))
+        job.cmd_JOB_REQUEST(G(ACTION='calibrate', A=1, B=2, LOAD_OUT=0., MATERIAL='PLA'))
     st = {'stage': 'push', 'by_hand': 0}
     def rest(target):
         return target - (OUT.c_enc() - (0. if single else job.joint_c[0]))
@@ -30,10 +30,11 @@ def run(single, hotend, a_true, early=False):
             if job.ext_cal and st['stage'] == 'seen':
                 st['stage'] = 'saved'; job.cmd_JOB_REQUEST(G(ACTION='cal_save'))
         elif st['stage'] == 'push':
+            st.setdefault('out', OUT.c_enc())
             if OUT.c_enc() >= GEAR - 0.5 or OUT.grabbed:
                 job.cmd_JOB_FEED(G(GRIPPED=1)); st['stage'] = 'length'
             elif not job.push_extra and job.step != 'push':
-                job.cmd_JOB_FEED(G(LENGTH=min(50., GEAR - OUT.c_enc() + 1.)))
+                job.cmd_JOB_FEED(G(LENGTH=min(200., GEAR - OUT.c_enc() + 1.)))
         elif st['stage'] == 'length':
             st['stage'] = 'auto'; job.cmd_JOB_REQUEST(G(ACTION='to_color', HOTEND=hotend, TEMP=210))
         elif st['stage'] == 'auto' and job.cal_expect:
@@ -63,6 +64,15 @@ for single in (False, True):
         assert abs(store['path'] - NOZZLE) < 5. and abs(store['to_extruder'] - GEAR) < 5., store
         print('  %s, E scale %.2f: stopped %.1f mm before the expected point, then %d x 2 mm by hand'
               % ('one filament' if single else 'two filaments', a_true, st['stop'], st['by_hand']))
+# the first piece: the shortest possible + 5 mm, also with a stored scale; the tip just out of the P3
+for scale in (None, 0.91072):
+    core, st, store = go(False, H, 1.01, store={} if scale is None else {'scale': scale})
+    g['run_until'](lambda: core.state == 'error' or 'path' in store, 3000)
+    first = job.capabilities()['first_min']
+    assert core.state != 'error' and not W.errors and job.splices == 1, (core.error, W.errors, job.splices)
+    assert abs(job.joint_c[0] - first - 5.) < 1.5 and abs(st['out'] - 100.) < 3. and abs(store['path'] - NOZZLE) < 5., \
+        (job.joint_c, first, st, store)
+    print('  first piece %.1f mm (shortest %.1f), tip %.0f mm past the encoder, scale %s' % (job.joint_c[0], first, st['out'], scale))
 # length 40 mm too long: the colour shows while it still extrudes by itself -> stops there
 core, st, store = go(False, H + 100., 1.01, early=True)
 g['run_until'](lambda: 'path' in store or core.state == 'error', 3000)

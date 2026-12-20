@@ -353,7 +353,7 @@ def pull_rest():
 def path_clear():
     return not P.home1() and not W.covers(P.H2)
 
-def calibrate(store, a_true=1.01, step=20., late=3., screen=False):
+def calibrate(store, a_true=1.01, step=5., late=3., screen=False):
     # first start calibration: the test user pushes the tip to the extruder gears, feeds `step` mm at a time
     # until the colour change shows at the nozzle, then 3 mm steps until `late` mm past it, confirms.
     # screen: the P3 screen's wizard instead of the printer macros: started as a request with the tube estimate
@@ -439,7 +439,7 @@ def calibrate(store, a_true=1.01, step=20., late=3., screen=False):
 
 # ---- scenarios (sim_file.py uses everything above this line)
 STORE = {}
-# 1. first start calibration (the test user feeds 20 mm steps and reacts 3 mm late)
+# 1. first start calibration (the test user feeds 5 mm steps and reacts 3 mm late)
 drv = calibrate(STORE)
 assert HOST.core.state == 'done', (HOST.core.state, HOST.core.error, job.error)
 print("  calibration: encoder -> extruder %.1f (true %.1f), encoder -> nozzle %.1f (true %.1f), scale %s (true 1.01);"
@@ -447,7 +447,7 @@ print("  calibration: encoder -> extruder %.1f (true %.1f), encoder -> nozzle %.
                                'clear' if path_clear() else 'NOT clear'))
 print("    link delay %s s one way (+%.1f s spikes), clock offset %s; scale step: %s" % (
     LAT, LAT_SPIKE, HOST.core.status()['clock'], ref_summary(HOST.core.cal['e0'])))
-# (the user reacts 3 mm late, after 20 / 3 mm feed steps: a few mm long)
+# (the user reacts 3 mm late, after 5 / 3 mm feed steps: a few mm long)
 assert abs(STORE['to_extruder'] - P_GEAR) < 3. and 0. <= STORE['path'] - P.P_EN < 10., STORE
 assert abs(STORE['scale'] - 1.01) < 0.001, STORE          # measured on buffer_min while extruding
 assert job.state == 'idle' and path_clear() and not W.errors, (job.state, W.errors)

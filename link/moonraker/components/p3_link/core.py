@@ -49,7 +49,9 @@ DEFAULTS = {
     'resume_level': 0.8,        # resume after a P3 pause with this share of the usable buffer
     'p3_timeout': 10.,          # s without P3 status: pause
     'anchor_threshold': 1.0,    # mm: tool change position differs more -> JOB_SHIFT
-    'cal_first': 200., 'cal_second': 400., 'cal_load_out': 100.,
+    # link calibration: the first piece is the shortest the P3 can splice (first_min) + cal_first_margin (cal_first:
+    # when the P3 does not report it); then the P3 feeds cal_load_out mm past its encoder: just out of its outlet
+    'cal_first': 200., 'cal_first_margin': 5., 'cal_second': 400., 'cal_load_out': 100.,
     # calibration: the user enters the length extruder -> nozzle, the printer extrudes by itself to cal_margin mm
     # before the point where the colour change is expected; the screen shows that point +- cal_margin
     'cal_margin': 10., 'cal_hotend': 140.,      # mm; cal_hotend: first suggestion for the length
@@ -619,10 +621,13 @@ class Core:
         if missing:
             raise RuntimeError(missing)
         self._reset()
-        self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f,%d:%.1f LAST=1' % (a, self.cfg['cal_first'], b, self.cfg['cal_second']))
+        scale = self.store.get('scale') or 1.
+        need = (self._job().get('capabilities') or {}).get('first_min')
+        first = self.cfg['cal_first'] if not need else (need + self.cfg['cal_first_margin']) / scale
+        self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f,%d:%.1f LAST=1' % (a, first, b, self.cfg['cal_second']))
         # END_OUT=0: no last cut, the scale step runs past the plan; the cut-off follows with a purge
-        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=calibration HOTEND=%.1f' % (
-            load_out or self.cfg['cal_load_out'], self._hotend_guess())
+        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=calibration HOTEND=%.1f SCALE=%.5f' % (
+            load_out or self.cfg['cal_load_out'], self._hotend_guess(), scale)
         if material:
             m = ''.join(c for c in str(material) if c.isalnum())[:12] or 'PLA'
             line += ' MATERIALS=%d:%s,%d:%s' % (a, m, b, m)
