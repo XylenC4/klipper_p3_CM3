@@ -37,6 +37,7 @@ DEFAULTS = {
     'manual_load_gap': 20.,     # manual load with a stored calibration: the P3 pushes the tip to this far before
                                 # the stored gears position, the user does the rest (screen shows the distances)
     'grab_check': 30.,          # after this much the encoder must have moved
+    'grab_check_hold': 10.,     # ... when the P3 holds a splice back until the extruder has the filament
     'grab_min': 0.5,            # ... at least this share of it
     'grab_retries': 2,          # not grabbed: the P3 pushes grab_push mm further, the extruder tries again
     'grab_push': 10.,
@@ -1143,7 +1144,10 @@ class Core:
             if now < ld['push_until'] or self._job().get('step') == 'push':
                 return
             ld.update({'push_until': None, 'enc0': enc, 'done': 0., 'checked': False})
-        if not ld['checked'] and ld['done'] >= self.cfg['grab_check']:
+        hold = self._job().get('cut_hold')
+        if not ld['checked'] and ld['done'] >= self.cfg['grab_check_hold' if hold else 'grab_check'] - 1e-6:
+            if hold and not self._settled(ld.get('moved_at', -1e9)):
+                return                                   # (few mm only: the encoder value after the move)
             ld['checked'] = True
             moved = enc - ld['enc0']
             if moved < self.cfg['grab_min'] * ld['done'] and ld.get('retries', 0) < self.cfg['grab_retries']:
@@ -1163,6 +1167,8 @@ class Core:
         if ld['checked'] and not ld.get('gripped_sent'):
             ld['gripped_sent'] = True
             self._p3('JOB_FEED GRIPPED=1')              # the P3 keeps the buffer full from now on
+        if ld['checked'] and hold:
+            return                                       # the P3 goes back to the cut position: hold the filament still
         if ld['done'] >= ld['target'] - 1e-6:
             if ld.get('trims', 0) < self.cfg['load_trim']:
                 # closed loop on the P3 encoder: the tip exactly at the nozzle (+ lead)

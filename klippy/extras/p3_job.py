@@ -97,6 +97,12 @@ class P3Job:
         self.approach = config.getfloat('approach', 90., minval=0.)
         self.approach_speed = config.getfloat('approach_speed', 4., above=0.)
         self.load_out = config.getfloat('load_out', 100., minval=0.)
+        # loading: a splice that would push the free tip past the extruder gears (its push + hold_margin, for the
+        # compression) waits until the extruder holds the tip; then the string goes back to the cut position, the
+        # buffer not below back_min; the encoder may move back_slip with it (more: the extruder does not hold)
+        self.hold_margin = config.getfloat('hold_margin', 5., minval=0.)
+        self.back_min = config.getfloat('back_min', 5., minval=0.)
+        self.back_slip = config.getfloat('back_slip', 5., above=0.)
         self.min_segment = config.getfloat('min_segment', 80., above=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
         self.splice_time_default = config.getfloat('splice_time', 40., above=0.)
@@ -200,6 +206,8 @@ class P3Job:
         self.enc_zeroed = False         # the encoder is zeroed once, before the tip reaches it
         self.fill_start = None
         self.push_extra = 0.            # loading: mm still to push (> 0) or to retract (< 0)
+        self.cut_hold = False           # loading: the next cut waits until the extruder holds the tip (_must_hold)
+        self.cut_gate = False           # back at the cut position: splice once the buffer has room for its push
         self.gripped = False            # loading: the printer's extruder holds the tip (refill from now on)
         self.load_out_job = self.load_out
         self.end_out_job = self.end_out
@@ -751,6 +759,42 @@ class P3Job:
         if self.state == 'loading' and abs(self.push_extra) > 0.05:
             return 'push', self.push_extra, None
         return None
+    def _must_hold(self, R):
+        # a splice pushes the string on: with the tip just before the extruder it would go past the gears (free tip,
+        # full buffer). Such a splice waits: the tip goes to the extruder first, the string comes back later.
+        # Only with the printer's stored calibration (else nobody knows where the gears are)
+        if (self.stored_cal is None or self.gripped or self.loaded or self.tip_at_encoder is None
+                or self.state not in ('preparing', 'loading')):
+            return False
+        enc = self._enc()
+        goal = self.load_out_job if self.state == 'preparing' else enc + self.push_extra
+        limit = max(self.load_out_job, self.stored_cal['to_extruder'])
+        return enc + R <= max(goal, enc) + 0.3 and enc + R + self._splice_push() + self.hold_margin > limit
+    def _cut_back(self, over):
+        # the extruder holds the tip: the drive pulls the string back until the blade is at the cut position again,
+        # the buffer loop gets shorter. Never further back than the string was after the last splice
+        inp = self.inp
+        room = self._level() - self._buf_min() - self.back_min
+        back = min(over, max(0., room))
+        self._set('back', 'back to the cut position for joint %d (%.0f mm)' % (self.joints_made + 1, back))
+        self._check_stop()
+        inp.busy = self.cur + 1
+        inp._settle()
+        e0 = self._enc()
+        if back > 0.05:
+            self.sp._sync(-back, self.tip_back_speed)
+            inp._settle()
+        slip = e0 - self._enc()
+        if slip > self.back_slip:
+            self._fail("going back to the cut position pulled the filament %.0f mm out of the printer: the extruder"
+                       " does not hold it" % (slip,))
+        if over - back > 0.5:
+            self.warnings['hold'] = "joint %d %.0f mm late: the buffer had no more room to go back" % (
+                self.joints_made + 1, over - back)
+        self.cut_hold = False
+        self.cut_gate = True
+        logging.info("p3_job: back %.1f of %.1f mm for joint %d, encoder %.1f mm back, buffer %.1f", back, over,
+                     self.joints_made + 1, slip, self._level())
     def _loop(self):
         inp, sp = self.inp, self.sp
         while True:
@@ -771,7 +815,28 @@ class P3Job:
                 continue
             nj = self._next_joint()
             R = nj[0] - self._blade_c() if nj else None
+            if R is not None and not self.cut_hold and self._must_hold(R):
+                self.cut_hold = True
+                logging.info("p3_job: joint %d waits for the extruder: cut %.1f mm ahead, tip %.1f mm past the encoder,"
+                             " the splice pushes %.1f mm", self.joints_made + 1, R, self._enc(), self._splice_push())
+            if self.cut_hold:
+                if not (self.gripped or self.loaded):
+                    R = None                            # push on to the extruder, past the cut position
+                elif R is not None and R < -0.3:
+                    self._cut_back(-R)
+                    continue
+                else:
+                    self.cut_hold = False               # (gripped before the cut position: the usual way)
+                    self.cut_gate = True
+            if self.cut_gate and R is not None and R <= 0.3:
+                need = self._level() - (self._fill_target() - self._splice_push())
+                if need > 0.5:
+                    self.inp.busy = 0
+                    self._set('wait', 'room for the splice: the printer uses %.0f mm first' % (need,))
+                    self._sleep(0.2)
+                    continue
             if R is not None and R <= 0.3:
+                self.cut_gate = False
                 self._splice_next(nj)
                 continue
             if R is None and self.state == 'running':
@@ -1666,7 +1731,7 @@ class P3Job:
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
             'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
             'ext_cal': self.ext_cal, 'cal_expect': self.cal_expect, 'cal_hotend': self.cal_hotend,
-            'cal_run': self.cal_run, 'unclamped': self.unclamped,
+            'cut_hold': self.cut_hold, 'cal_run': self.cal_run, 'unclamped': self.unclamped,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,

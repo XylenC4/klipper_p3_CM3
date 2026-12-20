@@ -175,6 +175,10 @@ Both calibrations end the same way: the P3 cuts off and asks to **unclamp the tu
 dialog). Confirmed, it pushes the cut piece out; the printer extrudes 5 mm (`cal_unload_extrude`), retracts the
 filament to 20 mm (`cal_unload_extra`) behind the extruder gears and switches the nozzle off. Not confirmed: no
 retraction, only the nozzle off.
+**Splice just before the extruder** (automatic and manual load): a splice pushes the string ~80 mm on. One that would
+push the free tip past the gears is held back: the P3 feeds to the extruder, the printer pulls 10 mm
+(`grab_check_hold`, checked on the P3 encoder) and stands still, the P3 goes back to the cut position (stops with an
+error when the encoder shows the filament coming out of the extruder) and splices once the buffer has room.
 **Before a print** the link checks both calibrations and cancels the print with a red message if one is missing:
 a path calibration that ran to its end and was applied, and link lengths measured since then. Applying another
 path calibration gives the P3 a new `path_cal_id` ([p3_inputs], SAVE_CONFIG); the link then drops its stored
