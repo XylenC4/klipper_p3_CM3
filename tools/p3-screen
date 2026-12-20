@@ -51,9 +51,17 @@ CAL_MARK = '# uncalibrated'
 MX, MY = 100, 80                        # target inset from the edges (the panel edges are hard to hit)
 TARGETS = [(MX, MY), (W - 1 - MX, MY), (W - 1 - MX, H - 1 - MY), (MX, H - 1 - MY), (W // 2, H // 2)]
 TARGET_NAMES = ['top left', 'top right', 'bottom right', 'bottom left', 'centre']
+CAL_MIN = (3750, 7000)                  # raw a, b below: no touch (older p3_touch without touch_min in its status)
+CAL_SAME = 6000                         # raw distance (a and b) to a target already tapped: the same place again
+CAL_MAX_ERR = 25                        # px: a calibration worse than this is not offered for saving
+CAL_CANCEL = (300, 384, 500, 452)
+CAL_SAVE = (40, 300, W // 2 - 20, H - 40)
+CAL_RETRY = (W // 2 + 20, 300, W - 40, H - 40)
+CAL_BACK = (W - 220, 0, W - 1, 80)
 MENU_BTN = (620, 12, 788, 80)
+MARK_TIME, MARK_R = 2., 24             # circle where the panel was touched: s shown, radius
 # menu: scrolling list with a scrollbar
-MENU_ITEMS = [('Printer link calibration', 'calwiz'), ('Touch calibration', 'touch'), ('Path calibration', 'path'), ('Manual move', 'manual'),
+MENU_ITEMS = [('Printer link calibration', 'calwiz'), ('Touch calibration', 'touch'), ('Path calibration', 'path'), ('Extruder calibration', 'ecal'), ('Manual move', 'manual'),
               ('Cutter test', 'cutter'), ('Splice tuning', 'splice'), ('Usage', 'usage'), ('WiFi', 'wifi'),
               ('Original firmware', 'restore')]
 MENU_BACK = (W - 200, 16, W - 24, 74)
@@ -175,6 +183,12 @@ CW_NEXT = (576, 300, W - 24, 376)
 CW_ROWS = [('heat', 'heat', 140), ('compression', 'compression', 196), ('cooling', 'cooling', 252)]
 CW_TUBE = ([(mm, (24 + k * 190, 212, 24 + k * 190 + 180, 276)) for k, mm in enumerate((-250, -100, -50, -10))] +
            [(mm, (24 + k * 133, 304, 24 + k * 133 + 125, 376)) for k, mm in enumerate((10, 50, 100, 250))])
+EC_TUBE = [(mm, (24 + k * 92, 236, 24 + k * 92 + 84, 286)) for k, mm in enumerate((-100, -10, 10, 100))]
+EC_MAT = (404, 236, 520, 286)               # extruder calibration: filament type
+EC_STEPS = [('Home the cam, the blade and the input', 'home'), ('Feed to the encoder', 'feed'),
+            ('Fill the buffer', 'fill'), ('Push to 50 mm before the extruder', 'push'),
+            ('Into the extruder gears (by hand)', ''), ('Heat, extrude to the nozzle (by hand)', ''),
+            ('Result: save or discard', '')]
 CW_TUBE_RANGE = (200, 1000)                # mm, P3 outlet -> extruder (estimate)             # colour seen (calibration) / loaded (manual load)
 JOB_ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending', 'unloading')
 SEG_COL = [(66, 133, 244), (234, 67, 53), (251, 188, 5), (52, 168, 83), (171, 71, 188), (0, 172, 193),
@@ -361,10 +375,14 @@ class Screen:
         self.page = 'main'
         self.cw = {'step': 'mat', 'a': 1, 'b': 2, 'mat': 'PLA', 'temp': 210, 'tube': 550,
                    'heat': 0., 'compression': 0., 'cooling': 0.}
+        self.ec = {'input': None, 'tube': None, 'mat': 0, 'ok': False}      # extruder calibration page
         self.lw_enc = None                  # grab test: encoder when the last extruder +-1 mm was sent
         self.cal_points = []
         self.cal_result = None              # (cfg, errs) or error text
+        self.cal_msg = ''                   # why the last tap did not count
         self.last_touch = None              # (x, y) of the last tap, shown on the calibration page
+        self.marks = []                     # touches shown as circles on every page: [x, y, shown until]
+        self.mark_down = False              # the last circle's touch is not over yet
         self.pc_stage = 'prepare'           # path calibration: prepare / running / result
         self.pc_input = None
         self.pc_message = ''
@@ -452,6 +470,7 @@ class Screen:
         self.page = 'cal'
         self.cal_points = []
         self.cal_result = None
+        self.cal_msg = ''
         self.message = ''
     def save_calibration(self):
         cfg, errs = self.cal_result
@@ -848,9 +867,45 @@ class Screen:
                 self.page = 'main'
         # running: the input's button in the bar stops it (handled by Klipper)
     # touch
+    def cal_good(self):
+        return max(self.cal_result[1]) <= CAL_MAX_ERR
+    def cal_tap(self, a, b, x, y):
+        # one target tapped; readings of the untouched panel and the same place twice (bounce) do not count
+        lim = (self.status.get('p3_touch') or {}).get('touch_min') or CAL_MIN
+        if a < lim[0] or b < lim[1]:
+            return
+        if inside(CAL_CANCEL, x, y):
+            self.page = 'main'
+            return
+        if any(abs(a - p[2]) < CAL_SAME and abs(b - p[3]) < CAL_SAME for p in self.cal_points):
+            self.cal_msg = 'same place as before, not counted: tap the red target'
+            return
+        self.cal_msg = ''
+        self.cal_points.append(TARGETS[len(self.cal_points)] + (a, b))
+        if len(self.cal_points) == len(TARGETS):
+            try:
+                self.cal_result = fit_calibration(self.cal_points)
+            except Exception as e:
+                self.cal_result = str(e)
+    def mark_touch(self, kind, x, y):
+        # one circle per touch: from the press on, moved to the position the tap / long press counts at
+        if kind == 'release':
+            self.mark_down = False
+            return
+        if self.mark_down and self.marks:
+            self.marks.pop()
+        self.marks.append([x, y, time.monotonic() + MARK_TIME])
+        self.mark_down = True
+    def live_marks(self):
+        now = time.monotonic()
+        self.marks = [m for m in self.marks if m[2] > now]
+        return self.marks
     def handle_touch(self, ev):
         x, y = ev['x'], ev['y']
         kind = ev['type']
+        if self.page == 'cal' and isinstance(self.cal_result, tuple) and 'a' in ev:
+            x, y = scale(self.cal_result[0], ev['a'], ev['b'])      # result shown: the new calibration, to try it
+        self.mark_touch(kind, x, y)
         if self.page == 'fw':
             self.touch_fw(kind, x, y)
             return
@@ -861,21 +916,13 @@ class Screen:
             if self.cal_result is None and 'a' not in ev:
                 self.cal_result = 'touch events without raw values: restart the Klipper service'
                 return
-            if self.cal_result is None and len(self.cal_points) < len(TARGETS):
-                tx, ty = TARGETS[len(self.cal_points)]
-                self.cal_points.append((tx, ty, ev.get('a', 0), ev.get('b', 0)))
-                if len(self.cal_points) == len(TARGETS):
-                    try:
-                        self.cal_result = fit_calibration(self.cal_points)
-                    except Exception as e:
-                        self.cal_result = str(e)
-                return
-            # result shown: large buttons, so they work even with a poor old calibration
-            if isinstance(self.cal_result, tuple) and x < W // 2 and y > H // 2:
+            if self.cal_result is None:
+                self.cal_tap(ev['a'], ev['b'], x, y)
+            elif isinstance(self.cal_result, tuple) and self.cal_good() and inside(CAL_SAVE, x, y):
                 self.save_calibration()
-            elif x >= W // 2 and y > H // 2:
+            elif inside(CAL_RETRY, x, y):
                 self.start_calibration()
-            elif y < 80 and x > W - 220:
+            elif inside(CAL_BACK, x, y):
                 self.page = 'main'
             return
         if self.page == 'menu':
@@ -885,6 +932,10 @@ class Screen:
             return
         if self.page == 'splice':
             self.touch_splice(kind, x, y)
+            return
+        if self.page == 'ecal':
+            if kind == 'tap':
+                self.touch_ecal(x, y)
             return
         if self.page == 'calwiz':
             if kind == 'tap':
@@ -1001,6 +1052,9 @@ class Screen:
             d.text((180, 172), 'Tap the red target: %s (%d/%d)' % (TARGET_NAMES[n], n + 1, len(TARGETS)),
                    font=self.f_mid, fill=FG)
             d.text((180, 290), 'yellow ring = where the last tap was registered', font=self.f_small, fill=DIM)
+            if self.cal_msg:
+                d.text((180, 318), self.cal_msg, font=self.f_small, fill=(250, 200, 50))
+            self.button(d, CAL_CANCEL, 'Cancel', (70, 70, 80))
             return
         if isinstance(self.cal_result, str):
             d.text((120, 130), 'Calibration failed:', font=self.f_mid, fill=(240, 110, 110))
@@ -1012,9 +1066,14 @@ class Screen:
                 cfg['min_a'], cfg['max_a'], cfg['min_b'], cfg['max_b'], cfg['invert_x'], cfg['invert_y'],
                 cfg['swap_xy']), font=self.f_small, fill=FG)
             d.text((120, 172), 'error per target: ' + '  '.join('%.0f' % e for e in errs) + ' px',
-                   font=self.f_small, fill=(120, 220, 120) if max(errs) < 25 else (240, 180, 60))
-            self.button(d, (40, 300, W // 2 - 20, H - 40), 'Save', (40, 140, 70))
-        self.button(d, (W // 2 + 20, 300, W - 40, H - 40), 'Retry')
+                   font=self.f_small, fill=(120, 220, 120) if self.cal_good() else (240, 180, 60))
+            if self.cal_good():
+                d.text((120, 204), 'tap anywhere to try it: the circle shows where the touch registers', font=self.f_small, fill=DIM)
+                self.button(d, CAL_SAVE, 'Save', (40, 140, 70))
+            else:
+                d.text((120, 204), 'a target was missed by more than %d px: please retry' % CAL_MAX_ERR, font=self.f_small,
+                       fill=(240, 180, 60))
+        self.button(d, CAL_RETRY, 'Retry')
         d.text((W - 210, 20), 'tap here: back', font=self.f_small, fill=DIM)
     def menu_scroll(self, delta):
         self.menu_top = max(0, min(max(0, len(MENU_ITEMS) - MENU_ROWS), self.menu_top + delta))
@@ -1048,6 +1107,8 @@ class Screen:
             self.start_calibration()
         elif key == 'path':
             self.start_path_cal()
+        elif key == 'ecal':
+            self.start_ecal()
         elif key == 'manual':
             self.page = 'manual'
             self.mm_message = ''
@@ -2066,6 +2127,119 @@ class Screen:
         return self.status.get('p3_job') or {}
     def job_mode(self):
         return self.job().get('state') not in (None, 'idle')
+    # extruder calibration: one filament, no splice: P3 encoder -> extruder gears (tube) and gears -> nozzle
+    # (hotend). Prepare page here, then a job: its steps, the loading wizard and the result on the job page
+    def start_ecal(self):
+        ins = self.inputs()[:self.n_inputs()]
+        det = [i for i, inp in enumerate(ins) if inp.get('state') in ('detected', 'homed')]
+        old = self.job().get('ext_cal') or {}
+        old = old.get('to_extruder') if old.get('state') == 'saved' else None
+        old = old or (self.job().get('stored_cal') or {}).get('to_extruder') or 550
+        self.ec.update(input=det[0] if len(det) == 1 else None, ok=False,
+                       tube=int(max(CW_TUBE_RANGE[0], min(CW_TUBE_RANGE[1], round(old / 10.) * 10))))
+        self.message = ''
+        self.page = 'ecal'
+    def ecal_job(self):
+        return self.job().get('name') == 'extruder_cal' and self.job().get('state') in JOB_ACTIVE
+    def ecal_result(self):
+        r = self.job().get('ext_cal') or {}
+        return r if self.ecal_job() and r.get('state') == 'wait' else None
+    def touch_ecal(self, x, y):
+        ec = self.ec
+        if inside(PC_BACK, x, y):
+            self.page = 'menu'
+            return
+        if y >= H - BAR:
+            i = self.bar_index(x)
+            ins = self.inputs()
+            if i < len(ins) and ins[i].get('state') in ('detected', 'homed'):
+                ec['input'] = i
+                self.message = ''
+            else:
+                self.message = 'input %d has no filament' % (i + 1,)
+            return
+        for mm, r in EC_TUBE:
+            if inside(r, x, y):
+                ec['tube'] = max(CW_TUBE_RANGE[0], min(CW_TUBE_RANGE[1], ec['tube'] + mm))
+                return
+        if inside(EC_MAT, x, y):
+            ec['mat'] = (ec['mat'] + 1) % len(CW_MATS)
+        elif inside(PC_CONFIRM, x, y):
+            ec['ok'] = not ec['ok']
+            self.message = ''
+        elif inside(PC_START, x, y):
+            if ec['input'] is None:
+                self.message = 'pick the input below first'
+            elif not ec['ok']:
+                self.message = 'first clamp the tube and empty the extruder (tap the box)'
+            elif self.host() is None:
+                self.message = 'the printer is not connected'
+            elif self.path_full():
+                self.message = 'filament in the path (home_1 / home_2): clear it first'
+            elif not self.actions:
+                self.message = 'input actions are off (P3_SCREEN_ACTIONS=1)'
+            else:
+                name, temp = CW_MATS[ec['mat']]
+                self.cw['temp'] = temp
+                self.lw_enc = None
+                self.request('ACTION=extruder_cal A=%d LOAD_OUT=%d MATERIAL=%s'
+                             % (ec['input'] + 1, ec['tube'] - 50, name), 'extruder calibration')
+                self.page = 'main'
+    def draw_ecal(self, d):
+        ec = self.ec
+        d.text((24, 18), 'Extruder calibration', font=self.f_big, fill=FG)
+        self.button(d, PC_BACK, 'Back', (70, 70, 80))
+        for k, t in enumerate(['1. Load filament into one input. No filament left in the P3 path.',
+                               '2. Clamp the tube at the P3 and at the extruder.',
+                               '3. Extruder and hotend empty (leftovers come out first).',
+                               '4. Tube P3 -> extruder, estimate:']):
+            d.text((24, 84 + 29 * k), t, font=self.f_small, fill=FG)
+        d.text((390, 166), '%d mm' % (ec['tube'],), font=self.f_mid, fill=(250, 200, 50))
+        d.text((24, 206), 'the P3 stops 50 mm before it; the rest goes in small steps', font=self.f_small, fill=DIM)
+        for mm, r in EC_TUBE:
+            self.button(d, r, '%+d' % (mm,), (70, 70, 80))
+        self.button(d, EC_MAT, CW_MATS[ec['mat']][0], (70, 70, 80))
+        d.text((532, 250), 'nozzle %d C' % (CW_MATS[ec['mat']][1],), font=self.f_small, fill=DIM)
+        d.rounded_rectangle(PC_CONFIRM, radius=12, fill=(40, 140, 70) if ec['ok'] else (60, 60, 66))
+        bx, by = PC_CONFIRM[0] + 18, (PC_CONFIRM[1] + PC_CONFIRM[3]) // 2
+        d.rectangle((bx, by - 14, bx + 28, by + 14), outline=(255, 255, 255), width=3)
+        if ec['ok']:
+            d.line((bx + 5, by, bx + 12, by + 8, bx + 24, by - 9), fill=(255, 255, 255), width=4)
+        d.text((bx + 44, by - 15), 'Tube clamped, extruder empty', font=self.f_mid, fill=(255, 255, 255))
+        self.button(d, PC_START, 'Start' if ec['input'] is None else 'Start input %d' % (ec['input'] + 1,),
+                    (40, 140, 70) if ec['input'] is not None and ec['ok'] else (60, 60, 66))
+        if self.message:
+            d.text((24, 361), self.message[:70], font=self.f_small, fill=(240, 110, 110))
+        self.draw_bar(d, ec['input'])
+    def draw_ecal_steps(self, d, j):
+        cur = {key: k for k, (name, key) in enumerate(EC_STEPS) if key}.get(j.get('step'), 0)
+        if j.get('tip_at_encoder') is None:
+            cur = min(cur, 1)                           # (the input to home_1 and to the encoder are both 'feed')
+        for k, (name, key) in enumerate(EC_STEPS):
+            col = (120, 220, 120) if k < cur else ((250, 200, 50) if k == cur else DIM)
+            d.text((24, 92 + 28 * k), 'ok' if k < cur else ('>' if k == cur else ''), font=self.f_small, fill=col)
+            d.text((70, 92 + 28 * k), name, font=self.f_small, fill=col)
+        if j.get('encoder') is not None:
+            d.text((560, 92), 'encoder', font=self.f_small, fill=DIM)
+            d.text((560, 116), '%.1f mm' % (j['encoder'],), font=self.f_mid, fill=FG)
+    def draw_ecal_result(self, d, j, r):
+        d.text((24, 88), '7  Result', font=self.f_mid, fill=FG)
+        has = r.get('old_to_extruder') is not None and r.get('old_path') is not None
+        rows = [('Tube: P3 encoder -> extruder', r['to_extruder'], r.get('old_to_extruder')),
+                ('Hotend: extruder -> nozzle', r['path'] - r['to_extruder'],
+                 r['old_path'] - r['old_to_extruder'] if has else None),
+                ('Together', r['path'], r.get('old_path'))]
+        for k, (name, v, old) in enumerate(rows):
+            y = 132 + 36 * k
+            d.text((24, y), name, font=self.f_small, fill=FG)
+            d.text((330, y - 4), '%.1f mm' % (v,), font=self.f_mid, fill=(120, 220, 120))
+            d.text((500, y), 'before: %.1f (%+.1f)' % (old, v - old) if has else 'not measured before',
+                   font=self.f_small, fill=DIM)
+        msg = 'sent to the printer, waiting for its answer' if j.get('requests') else \
+            'after it the P3 cuts off and the printer purges 160 mm'
+        d.text((24, 256), msg, font=self.f_small, fill=(250, 200, 50))
+        self.button(d, JOB_LEFT, 'Save', (40, 140, 70))
+        self.button(d, LW_DONE, 'Discard', (70, 70, 80))
     def load_wizard(self):
         j = self.job()
         return j.get('state') == 'loading' and not j.get('loaded')
@@ -2116,6 +2290,12 @@ class Screen:
         self.run('JOB_REQUEST ' + line, label)
     def touch_wizard(self, x, y):
         j = self.job()
+        if self.ecal_result():
+            for r, a, label in ((JOB_LEFT, 'cal_save', 'save'), (LW_DONE, 'cal_discard', 'discard')):
+                if inside(r, x, y) and not j.get('requests'):
+                    self.request('ACTION=' + a, label)
+                    return True
+            return False
         if not j.get('gripped'):
             # 5: tip to the gears (P3 push / back), grab test with the extruder +-1 mm, then "Gripped"
             for mm, r in LW_P3:
@@ -2143,20 +2323,25 @@ class Screen:
                     self.request('ACTION=extrude LENGTH=%d' % (mm,), 'extruder %+d mm' % (mm,))
                 return True
         if inside(LW_DONE, x, y):
-            if j.get('name') == 'calibration':
-                self.request('ACTION=color_seen', 'colour changed')
+            if j.get('name') in ('calibration', 'extruder_cal'):
+                self.request('ACTION=color_seen', 'colour changed' if j['name'] == 'calibration' else 'at the nozzle')
             else:
                 self.request('ACTION=loaded', 'loaded')
             return True
         return False
     def draw_wizard(self, d, j):
+        if self.ecal_result():
+            return self.draw_ecal_result(d, j, self.ecal_result())
         cal = j.get('name') == 'calibration'
+        single = j.get('name') == 'extruder_cal'
         enc = j.get('encoder')
         gripped = j.get('gripped')
         if not gripped:
             step = '5  Move the filament to the extruder gears'
         elif cal:
             step = '6  Extrude until the colour changes %s at the nozzle' % (self.joint_inputs(j),)
+        elif single:
+            step = '6  Extrude until the filament comes out of the nozzle'
         else:
             step = '6  Extrude until the filament is at the nozzle'
         d.text((24, 88), step, font=self.f_mid, fill=FG)
@@ -2201,7 +2386,7 @@ class Screen:
         d.text((24, 278), 'printer extruder: back (-) / extrude (+)', font=self.f_small, fill=DIM)
         for mm, r in LW_EXT:
             self.button(d, r, '%+d' % (mm,), (60, 60, 66) if not hot else (ACC if mm > 0 else (150, 90, 30)))
-        self.button(d, LW_DONE, 'Colour changed' if cal else 'Loaded', (40, 140, 70))
+        self.button(d, LW_DONE, 'Colour changed' if cal else 'At the nozzle' if single else 'Loaded', (40, 140, 70))
     # printer link calibration wizard: 1 filament type and inputs, 2 splice settings, 3 tube length; then the job
     # (4 push to the tube end, 5 gears, 6 heat + extrude to the nozzle, 7 colour changed) on the job page
     def cw_inputs(self):
@@ -2414,6 +2599,13 @@ class Screen:
                 'aborted': (240, 110, 110)}.get(st, (120, 170, 255))
         d.text((250, 26), st + (' - %s' % j['name'] if j.get('name') else ''), font=self.f_mid, fill=scol)
         self.button(d, MENU_BTN, 'Menu')
+        if self.ecal_job() and j.get('state') == 'preparing' and not self.heat_ask():
+            self.draw_ecal_steps(d, j)
+            d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
+            tw = d.textlength('STOP', font=self.f_big)
+            d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
+            self.draw_bar(d)
+            return
         if self.heat_ask() or self.load_wizard():
             if self.heat_ask():
                 self.draw_heat_ask(d, j)
@@ -2544,7 +2736,11 @@ class Screen:
         {'main': self.draw_main, 'menu': self.draw_menu, 'cal': self.draw_cal,
          'pcal': self.draw_path_cal, 'manual': self.draw_manual, 'wifi': self.draw_wifi,
          'kbd': self.draw_kbd, 'splice': self.draw_splice, 'cutter': self.draw_cutter, 'usage': self.draw_usage, 'fw': self.draw_fw,
-         'restore': self.draw_restore, 'calwiz': self.draw_calwiz}[self.page](d)
+         'restore': self.draw_restore, 'calwiz': self.draw_calwiz, 'ecal': self.draw_ecal}[self.page](d)
+        for x, y, until in self.live_marks():
+            d.ellipse((x - MARK_R, y - MARK_R, x + MARK_R, y + MARK_R), outline=(0, 0, 0), width=7)
+            d.ellipse((x - MARK_R + 2, y - MARK_R + 2, x + MARK_R - 2, y + MARK_R - 2), outline=(255, 220, 40), width=3)
+            d.ellipse((x - 3, y - 3, x + 3, y + 3), fill=(255, 220, 40))
         return im
     def show(self, im):
         if self.fb is None:
@@ -2562,7 +2758,7 @@ class Screen:
                            (self.status.get('p3_inputs') or {}).get('busy'),
                            (self.status.get('p3_inputs') or {}).get('prompt'),
                            self.running, self.message, self.pressed, self.cal_points, str(self.cal_result),
-                           self.last_touch, self.flash if err else None, self.pc_stage, self.pc_input,
+                           self.last_touch, self.cal_msg, self.live_marks(), self.flash if err else None, self.pc_stage, self.pc_input,
                            self.pc_message, self.pc_extra, self.wf_nets, sorted(self.wf_saved), self.wf_state,
                            self.wf_busy, self.wf_message, self.wf_top, self.kb_ssid, self.kb_text, self.kb_mode,
                            self.kb_show, self.ct_power, self.ct_time, self.ct_message,
@@ -2574,7 +2770,7 @@ class Screen:
                             ('home_1', 'home_2', 'buffer_min', 'buffer_max')] if self.page == 'manual' else None,
                            (self.status.get('filament_encoder p3') or {}).get('position') if self.page == 'manual' else None, (self.status.get('p3_inputs') or {}).get('path_cal'),
                            (self.status.get('filament_encoder p3') or {}).get('position') if self.page == 'pcal' else None,
-                           self.status.get('p3_job'), self.cw if self.page == 'calwiz' else None, self.lw_enc,
+                           self.status.get('p3_job'), self.cw if self.page == 'calwiz' else None, self.ec if self.page == 'ecal' else None, self.lw_enc,
                            self.fw_stage, self.fw_msg, self.fw_busy, sorted(self.fw_info.items()), self.fw_disc_top,
                            (int(time.monotonic() - self.fw_t0), self.fw_log_tail()) if self.page == 'fw' and self.fw_busy else None],
                           sort_keys=True, default=str)

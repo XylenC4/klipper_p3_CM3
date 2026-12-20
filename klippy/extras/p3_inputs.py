@@ -17,7 +17,7 @@
 # checked between them.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging, math
+import logging, math, time, uuid
 
 STATES = ('empty', 'detected', 'homed', 'error', 'busy')
 
@@ -101,6 +101,9 @@ class P3Inputs:
         self.ft_settle = config.getfloat('feed_test_settle', 20., minval=0.)
         self.ft_max_speed = config.getfloat('feed_test_max_speed', 100., above=0.)
         self.path_cal = {}
+        # id of the last complete PATH_CALIBRATE that was applied ('': none). The printer link stores it with its own
+        # calibration: another id = the lengths there were measured with an older path calibration
+        self.path_cal_id = config.get('path_cal_id', '')
         self.feed_test = {}
         self.out_stepper = self.encoder = self.btn_buffer_max = None
         self.btn_buffer_min = self.btn_home2 = None
@@ -951,6 +954,15 @@ class P3Inputs:
                 gcode.run_script_from_command("SET_GCODE_VARIABLE MACRO=%s VARIABLE=%s VALUE=%.2f"
                                               % (self.geometry_macro, k, v))
                 msg.append("%s %.2f" % (k, v))
+        # only a calibration that ran to its end counts; a part of one changed the values too: none is valid then
+        if res['state'] == 'done':
+            if not res.get('id'):
+                res['id'] = '%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), uuid.uuid4().hex[:6])
+            self.path_cal_id = res['id']
+        else:
+            self.path_cal_id = ''
+            msg.append('NOT complete (no print until PATH_CALIBRATE ran to its end)')
+        configfile.set(self.name, 'path_cal_id', self.path_cal_id)
         res['applied'] = True
         gcmd.respond_info("PATH_CALIBRATE: applied %s (SAVE_CONFIG to keep)" % (", ".join(msg),))
     cmd_PATH_CALIBRATE_APPLY_help = "Apply the encoder pulses_per_mm of the last successful" \

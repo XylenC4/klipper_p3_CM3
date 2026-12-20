@@ -9,7 +9,7 @@ import p3_link
 from gcodegen import generate
 
 class FakeP3(tornado.websocket.WebSocketHandler):
-    scripts = []; conns = []; refuse = None; status = {'state': 'idle', 'capabilities': {'max_rate': 2.2, 'min_segment': 80.}}
+    scripts = []; conns = []; refuse = None; status = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 80.}}
     def open(self): FakeP3.conns.append(self)
     def on_close(self):
         if self in FakeP3.conns: FakeP3.conns.remove(self)
@@ -87,7 +87,7 @@ async def main():
     lines, truth = generate([[0], [0, 1], [1]], layers=10)
     open(os.path.join(gdir, 'a.gcode'), 'w').write('\n'.join(lines))
     server = Server(gdir)
-    server.db.items[('p3_link', 'calibration')] = {'path': 1450., 'to_extruder': 1350.}
+    server.db.items[('p3_link', 'calibration')] = {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}
     comp = p3_link.load_component(Cfg(server, {'host': 'localhost', 'port': port, 'reconnect_delay': 0.3}))
     await comp.component_init()
     await server.h['server:klippy_ready']()
@@ -177,7 +177,7 @@ async def main():
     # the same from the macro (a print that got past the first check): error + cancel instead of a pause
     server.k.gcode.clear(); server.console.clear()
     comp.core.state = 'idle'
-    comp.core.p3 = {'state': 'idle', 'capabilities': {'first_min': 142.2}}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'first_min': 142.2}}
     comp.print_state = 'cancelled'      # print_stats not updated yet (the macro runs right at the start)
     await server.rm['p3_print_start']()
     assert 'CANCEL_PRINT' in server.k.gcode and any('comes too early' in g for g in server.console), \
@@ -204,7 +204,7 @@ async def main():
     early = ['M109 S210', 'SPLICER_PRINT_START', 'M83', 'T0', 'G1 X1 E60', 'T1', 'G1 X2 E400',
              '; filament_diameter = 1.75,1.75', '; first_layer_height = 0.2']
     open(os.path.join(gdir, 'early.gcode'), 'w').write('\n'.join(early))
-    comp.core.p3 = {'state': 'idle', 'capabilities': {'first_min': 142.2}}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'first_min': 142.2}}
     server.k.gcode.clear(); server.console.clear()
     comp._status_update({'print_stats': {'state': 'cancelled'}})
     comp._status_update({'print_stats': {'state': 'printing', 'filename': 'early.gcode'}})
@@ -212,8 +212,24 @@ async def main():
     msg = [g for g in server.console if 'cuboid' in g]
     assert msg and 'in filament 1 (T0, P3 input 1)' in msg[0] and '0.20 mm high' in msg[0], server.console
     print('  first piece too short ->', msg[0][3:110], '...')
+    # the early file check: no link calibration since the last path calibration -> cancelled, for P3 files only
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p2'}
+    comp.core.state = 'idle'
+    open(os.path.join(gdir, 'plain.gcode'), 'w').write('\n'.join(['M109 S210', 'G1 X1 E5']))
+    for fn, refused in (('plain.gcode', False), ('a.gcode', True)):
+        server.k.gcode.clear(); server.console.clear()
+        comp._status_update({'print_stats': {'state': 'printing', 'filename': fn}})
+        if refused:
+            await wait(lambda: 'CANCEL_PRINT' in server.k.gcode)
+        else:
+            await asyncio.sleep(0.5)
+        assert ('CANCEL_PRINT' in server.k.gcode) == refused, (fn, server.k.gcode)
+        assert any('link is not calibrated' in g for g in server.console) == refused, (fn, server.console)
+        comp._status_update({'print_stats': {'state': 'cancelled'}})
+    comp.core.out_p3.clear(); comp.core.state = 'idle'
+    print('  link not calibrated since the path calibration -> cancelled; a file without the P3 prints')
     # the P3 refuses JOB_START: error + cancel instead of a pause that never ends
-    comp.core.p3 = {'state': 'idle'}
+    comp.core.p3 = {'state': 'idle', 'path_cal_id': 'p1'}
     comp.core.state = 'idle'
     server.k.gcode.clear(); server.console.clear()
     comp._status_update({'print_stats': {'state': 'printing', 'filename': 'a.gcode'}})

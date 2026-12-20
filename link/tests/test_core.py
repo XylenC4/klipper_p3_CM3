@@ -11,8 +11,8 @@ import core as hostcore
 
 lines = ['M109 S210', 'SPLICER_PRINT_START', 'M82', 'G92 E0', 'G1 X10 E20 F500', 'G92 E0', 'M83', 'T0',
          'G1 X1020 E300 F600', 'T1', 'G1 X20 E300 F600', 'T0', 'G1 X1020 E300 F600']
-c = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350.})
-c.on_p3_status({'state': 'idle', 'capabilities': {'max_rate': 2.2, 'min_segment': 80., 'feed_speed': 15.,
+c = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'})
+c.on_p3_status({'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 80., 'feed_speed': 15.,
                                                   'splice_time': 40., 'buffer_usable': 94.}}, 0.)
 c.on_print_start(lines, 0.)
 assert c.plan['first_tool'] == 0 and len(c.plan['changes']) == 2, c.plan
@@ -77,13 +77,12 @@ c._printer('G1 E5.00 F300')
 assert c.out_printer == ['G1 E5.00 F300'], c.out_printer
 c2 = hostcore.Core({}, {}); c2._hot('x'); assert c2._hot_wait() is None
 # auto mode (load and start by itself) only once calibrated, and only with auto_load
-caps = {'state': 'idle', 'capabilities': {'max_rate': 2.2, 'min_segment': 80., 'feed_speed': 15., 'splice_time': 40.,
+caps = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 80., 'feed_speed': 15., 'splice_time': 40.,
                                           'buffer_usable': 94.}}
-# LOAD_OUT from the stored calibration: automatic 3 mm into the gears, manual 20 mm before them; not calibrated:
-# none (the P3's own default); the stored values go along for the loading screen
-for store, cfg, manual, load_out in (({'path': 1450., 'to_extruder': 1350.}, {}, False, 'LOAD_OUT=1353.0'),
-                                     ({}, {}, True, None),
-                                     ({'path': 1450., 'to_extruder': 1350.}, {'auto_load': 0}, True, 'LOAD_OUT=1330.0')):
+# LOAD_OUT from the stored calibration: automatic 3 mm into the gears, manual 20 mm before them; the
+# stored values go along for the loading screen
+for store, cfg, manual, load_out in (({'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}, {}, False, 'LOAD_OUT=1353.0'),
+                                     ({'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}, {'auto_load': 0}, True, 'LOAD_OUT=1330.0')):
     c3 = hostcore.Core(cfg, store); c3.on_p3_status(caps, 0.); c3.on_print_start(lines, 0.)
     js = [l for l in c3.out_p3 if l.startswith('JOB_START')][0]
     assert c3.manual == manual, (c3.manual, manual)
@@ -95,7 +94,7 @@ print('  nozzle checks and auto_load OK')
 for jst, printing, cmd, mode in (('aborted', False, 'CANCEL_PRINT', 'cancel'), ('aborted', True, 'CANCEL_PRINT', 'cancel'),
                                  ('error', False, 'CANCEL_PRINT', 'cancel'), ('error', True, 'CANCEL_PRINT', 'cancel'),
                                  ('error', True, 'PAUSE', 'pause'), ('aborted', True, 'CANCEL_PRINT', 'pause')):
-    c4 = hostcore.Core({'on_p3_error': mode}, {'path': 1450., 'to_extruder': 1350.}); c4.on_p3_status(caps, 0.); c4.on_print_start(lines, 0.)
+    c4 = hostcore.Core({'on_p3_error': mode}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}); c4.on_p3_status(caps, 0.); c4.on_print_start(lines, 0.)
     if printing:
         c4._start_printing()
     c4.out_printer.clear()
@@ -107,7 +106,7 @@ for jst, printing, cmd, mode in (('aborted', False, 'CANCEL_PRINT', 'cancel'), (
 print('  P3 stop / P3 error -> cancel (red), on_p3_error: pause -> pause OK')
 # the P3 wants to load but the hotend is too cold for extrusion (heaters off): red message + dialog (heat to the
 # file's temperature or cancel), loading waits; heated again: the dialog closes and it loads
-c5 = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350.}); c5.on_p3_status(caps, 0.)
+c5 = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}); c5.on_p3_status(caps, 0.)
 c5.on_print_start(['M109 S215'] + lines, 0.)
 c5.pr.update({'target': 0., 'temp': 150., 'min_extrude': 170., 'printing': True})
 c5.out_printer.clear()
@@ -128,7 +127,7 @@ print('  P3 load with a cold hotend -> heat-or-cancel dialog, heated again -> lo
 # the print stops before it started (cancel while the P3 prepares): the P3 keeps the job, dialog restart / cancel;
 # the same print started again goes on with it (no second JOB_START), another print is refused, Cancel cuts off
 def gone_core():
-    g = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350.}); g.on_p3_status(dict(caps, state='idle'), 0.)
+    g = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'}); g.on_p3_status(dict(caps, state='idle'), 0.)
     g.pr.update({'filename': 'box.gcode', 'printing': True, 'target': 210., 'temp': 210.}); g.on_print_start(lines, 0.)
     g.on_p3_status(dict(caps, state='preparing'), 1.)
     return g
@@ -194,7 +193,7 @@ g = gone_core(); g._start_printing(); g.on_cancel()
 assert g.state == 'cancelled' and 'JOB_END' in g.out_p3
 print('  missed cancel -> dialog after start_grace; cancel while printing -> JOB_END OK')
 # the P3's cut-off waits for the tube to be unclamped: dialog once, SPLICER_PUSH confirms (JOB_PUSH_OUT)
-u = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350.})
+u = hostcore.Core({}, {'path': 1450., 'to_extruder': 1350., 'path_cal_id': 'p1'})
 u.on_p3_status(dict(caps, state='unloading', step='unclamp'), 1.); u.tick(1.); u.tick(1.5)
 dlg = [l for l in u.out_printer if 'action:prompt' in l]
 assert sum('prompt_begin' in l for l in dlg) == 1 and any('Tube unclamped: push out|SPLICER_PUSH|primary' in l for l in dlg), dlg
@@ -211,7 +210,7 @@ print('core test OK')
 # first piece too short for the P3: one-layer cuboid in the first filament
 import core as _c
 cc = _c.Core({'splice_offset': -30.}, {'scale': 0.91096})
-cc.p3 = {'state': 'idle', 'capabilities': {'first_min': 142.2}}
+cc.p3 = {'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'first_min': 142.2}}
 pl = {'segments': [[1, 109.68], [2, 298.5]], 'first_tool': 0, 'diameters': {0: 1.75}, 'first_layer': 0.2}
 m = cc.first_short(pl)
 assert m and 'cuboid of 27 x 27 mm, 0.20 mm high' in m and 'filament 1 (T0, P3 input 1)' in m, m

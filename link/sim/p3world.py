@@ -441,6 +441,7 @@ class Usage:
     def session_end(s): s.session = False; s.end_of_procedure()
 USAGE = Usage()
 inp = PI.P3Inputs(Cfg()); sp = PS.P3Splice(Cfg()); job = PJ.P3Job(JobCfg())
+inp.path_cal_id = 'sim'            # path calibration done
 for e in ('klippy:mcu_identify', 'klippy:connect'):
     for f in pr.h.get(e, []): f()
 STOP_XY = (650, 330)

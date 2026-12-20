@@ -141,7 +141,7 @@ class P3Job:
         self.timer = self.reactor.register_timer(self._monitor)
         gcode = self.printer.lookup_object('gcode')
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
-                    'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
+                    'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
                     'JOB_PUSH_OUT', 'JOB_CLEAR_PATH'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
@@ -204,6 +204,7 @@ class P3Job:
         self.load_out_job = self.load_out
         self.end_out_job = self.end_out
         self.stored_cal = None
+        self.ext_cal = None             # extruder calibration measured by the printer host (JOB_CAL)
         self.shift = 0.
     # stop request from the screen while the job moves something
     def _touch(self, ev):
@@ -1187,9 +1188,11 @@ class P3Job:
             length = max(length, -room)
         self.push_extra += length
     REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'loaded': (), 'heat': ('TEMP',),
-                'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL')}
+                'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL'),
+                'extruder_cal': ('A', 'LOAD_OUT', 'MATERIAL'), 'cal_save': (), 'cal_discard': ()}
     cmd_JOB_REQUEST_help = "Screen wizard -> printer host: JOB_REQUEST ACTION=extrude|grab_test LENGTH=<mm> | color_seen |" \
-                           " loaded | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL="
+                           " loaded | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL= |" \
+                           " extruder_cal A= LOAD_OUT= MATERIAL= | cal_save | cal_discard"
     def cmd_JOB_REQUEST(self, gcmd):
         action = gcmd.get('ACTION').lower()
         if action not in self.REQUESTS:
@@ -1208,8 +1211,8 @@ class P3Job:
                 params[k.lower()] = gcmd.get_float(k, minval=0., maxval=3000.)
         if action in ('extrude', 'grab_test') and abs(params['length']) < 0.01:
             raise gcmd.error("JOB_REQUEST: %s needs LENGTH (negative: the extruder retracts)" % (action,))
-        if action == 'calibrate' and self.state not in ('idle', 'done'):
-            raise gcmd.error("JOB_REQUEST: calibrate only without a job (job %s)" % (self.state,))
+        if action in ('calibrate', 'extruder_cal') and self.state not in ('idle', 'done'):
+            raise gcmd.error("JOB_REQUEST: %s only without a job (job %s)" % (action, self.state))
         self.req_seq += 1
         self.requests = (self.requests + [[self.req_seq, action, params]])[-5:]
         self.req_msg = ''
@@ -1218,6 +1221,21 @@ class P3Job:
         rid = gcmd.get_int('ID')
         self.requests = [r for r in self.requests if r[0] != rid]
         self.req_msg = gcmd.get('MSG', '')
+    cmd_JOB_CAL_help = "Extruder calibration result from the printer host, for the screen: JOB_CAL TO_EXTRUDER=<mm>" \
+                       " PATH=<mm> [OLD_TO_EXTRUDER=<mm> OLD_PATH=<mm>] (waits for save / discard) |" \
+                       " JOB_CAL STATE=saved|discarded"
+    def cmd_JOB_CAL(self, gcmd):
+        st = gcmd.get('STATE', '')
+        if st:
+            if self.ext_cal is None or st not in ('saved', 'discarded'):
+                raise gcmd.error("JOB_CAL: no result, or STATE not saved / discarded")
+            self.ext_cal = dict(self.ext_cal, state=st)
+            return
+        te = gcmd.get_float('TO_EXTRUDER', minval=0., maxval=5000.)
+        pa = gcmd.get_float('PATH', minval=te, maxval=5000.)
+        self.ext_cal = {'state': 'wait', 'to_extruder': te, 'path': pa,
+                        'old_to_extruder': gcmd.get_float('OLD_TO_EXTRUDER', None, minval=0., maxval=5000.),
+                        'old_path': gcmd.get_float('OLD_PATH', None, minval=0., maxval=5000.)}
     cmd_JOB_HOST_help = "The printer host's nozzle data for the screen: JOB_HOST NOZZLE= TARGET= MIN= PRINTING=0|1"
     def cmd_JOB_HOST(self, gcmd):
         # HEAT: the print file's nozzle temperature, ASK=1: the printer host asks to heat the nozzle for loading
@@ -1625,6 +1643,7 @@ class P3Job:
             'buffer_level': None if level is None else round(level, 1), 'buffer_max': self._buf_max(),
             'drain_rate': round(self.rate, 2), 'printer_rate': round(self.rate_e(), 2) if self.syncs else 0.,
             'margin_s': margin, 'busy_s': round(busy, 1), 'cut_wait': cut_wait, 'stored_cal': self.stored_cal,
+            'ext_cal': self.ext_cal,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
@@ -1644,6 +1663,7 @@ class P3Job:
             'joint_c': list(self.joint_c)[-50:], 'joints_in_path': len(self._joints_in_path()),
             'splices': self.splices, 'splice_times': list(self.splice_times),
             'tip_at_encoder': self.tip_at_encoder, 'capabilities': cap,
+            'path_cal_id': self.inp.path_cal_id,
             'encoder': round(self._enc(), 2) if self.inp.encoder is not None else None,
             'purge_to_clear': self._purge_to_clear(), 'shift': round(self.shift, 2),
             'pairs': {k: list(v) for k, v in self.pairs.items()},

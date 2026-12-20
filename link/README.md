@@ -164,6 +164,15 @@ are requests in the P3 status, `JOB_REQUEST`, answered on the screen):
    shows how far it is past the P3 encoder) -> **offset 2: extruder -> nozzle**. Then the **scale**: the printer extrudes slowly (3
    mm/s, 500 ... 900 mm) while the P3 takes buffer_min references; the P3 cuts the filament off (no retraction). Offsets
    and scale are saved (Moonraker database).
+Only the two lengths (tube or hotend changed): Menu -> *Extruder calibration*, with **one filament and no
+splice**: pick the input and the tube estimate; the P3 feeds to 50 mm before the extruder; then steps 5 and 6
+as above, with the filament tip itself at the gears and at the nozzle. The result (tube: P3 encoder ->
+extruder; hotend: extruder -> nozzle) is shown next to the stored values and kept only with *Save*; the scale
+stays. Then the P3 cuts off and the printer purges 160 mm.
+**Before a print** the link checks both calibrations and cancels the print with a red message if one is missing:
+a path calibration that ran to its end and was applied, and link lengths measured since then. Applying another
+path calibration gives the P3 a new `path_cal_id` ([p3_inputs], SAVE_CONFIG); the link then drops its stored
+lengths (the scale stays as the start value). Files without `SPLICER_PRINT_START` are not checked.
 From the printer console instead: `SPLICER_CALIBRATE A=1 B=2 [TEMP=210]` (cold nozzle without TEMP: a Mainsail
 prompt asks for the temperature), `SPLICER_PUSH LENGTH=` (negative: back), `SPLICER_FEED LENGTH=` (negative:
 back), `SPLICER_COLOR_SEEN`.

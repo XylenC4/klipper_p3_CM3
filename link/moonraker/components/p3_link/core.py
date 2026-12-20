@@ -165,6 +165,7 @@ class Core:
     def on_p3_status(self, st, now):
         self.p3 = st
         self.p3_time = now
+        self._check_path_cal()
     def on_printer_status(self, st):
         self.pr.update(st)
     def on_live_e(self, t, e):
@@ -281,6 +282,28 @@ class Core:
         return self.p3 or {}
     def calibrated(self):
         return self.store.get('path') is not None and self.store.get('to_extruder') is not None
+    def _check_path_cal(self):
+        # another path calibration on the P3 than the one the stored lengths were measured with: not calibrated any
+        # more. The scale stays as the start value (every print measures it again). Never during a job.
+        pid = self._job().get('path_cal_id')
+        if pid is None or self.state not in ('idle', 'done', 'error', 'cancelled'):
+            return                          # no full status yet, or a job runs
+        if self.calibrated() and (not pid or self.store.get('path_cal_id') != pid):
+            for k in ('to_extruder', 'path', 'path_cal_id'):
+                self.store.pop(k, None)
+            self._msg('P3: new path calibration, the printer link calibration is reset: calibrate it again before'
+                      ' the next print')
+    def cal_missing(self, link=True):
+        """Why a print (link=False: a link calibration) cannot start yet, None: calibrated."""
+        pid = self._job().get('path_cal_id')
+        if pid is None:
+            return 'P3: no calibration status from the P3 (not connected, Klipper not ready or an old P3 plugin)'
+        if not pid:
+            return 'P3: no complete path calibration: run Menu > Path calibration on the P3 first'
+        if link and (not self.calibrated() or self.store.get('path_cal_id') != pid):
+            return ('P3: the printer link is not calibrated since the last path calibration: run Menu > Extruder'
+                    ' calibration or Printer link calibration on the P3 first')
+        return None
     # ---- print
     def prepare(self, path):
         """File checks and splice plan of a print file -> {'error'} or {'plan', 'warns',
@@ -314,7 +337,9 @@ class Core:
         short = self.first_short(plan)
         if short:
             return {'error': short}
-        return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn)}
+        mark = self.planner.start_marker.upper()
+        return {'plan': plan, 'warns': warns, 'file_temp': _file_temp(lines, mn),
+                'uses_p3': any(x.strip().upper().startswith(mark) for x in lines)}
     def _send_tower(self, prep):
         # the purge tower's places in the print file to Klipper's [p3_tower] (none without that section)
         if self.pr.get('tower') is None:
@@ -345,6 +370,9 @@ class Core:
                 raise RuntimeError("P3: busy (%s)" % (self.state,))
         if self._job().get('state') not in (None, 'idle'):
             raise RuntimeError("P3: the P3 job is %s (finish or reset it first)" % (self._job().get('state'),))
+        missing = self.cal_missing()
+        if missing:
+            raise RuntimeError(missing)
         prep = prep or self.prepare(path)
         if 'error' in prep:
             raise RuntimeError(prep['error'])
@@ -583,6 +611,9 @@ class Core:
             raise RuntimeError("SPLICER_CALIBRATE: busy (%s)" % (self.state,))
         if a == b:
             raise RuntimeError("SPLICER_CALIBRATE: two different inputs")
+        missing = self.cal_missing(link=False)
+        if missing:
+            raise RuntimeError(missing)
         self._reset()
         self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f,%d:%.1f LAST=1' % (a, self.cfg['cal_first'], b, self.cfg['cal_second']))
         # END_OUT=0: no last cut, the scale step runs past the plan; the cut-off follows with a purge
@@ -592,8 +623,36 @@ class Core:
             line += ' MATERIALS=%d:%s,%d:%s' % (a, m, b, m)
         self._p3(line)
         self.state = 'cal_prepare'
-        self.cal = {'a': a, 'b': b, 'fed': 0.}
+        self.cal = {'a': a, 'b': b, 'fed': 0., 'path_cal_id': self._job().get('path_cal_id')}
         self._msg('P3 calibration: the P3 prepares a string with a colour change (input %d -> %d)' % (a, b))
+    def cmd_extruder_cal(self, a, load_out=None, material=None):
+        # the two lengths only, with one filament and no splice: the tip itself at the gears and at the nozzle.
+        # The user saves or discards the result on the P3 screen; the scale stays as it is.
+        if self.state not in ('idle', 'done', 'error', 'cancelled'):
+            raise RuntimeError("extruder calibration: busy (%s)" % (self.state,))
+        missing = self.cal_missing(link=False)
+        if missing:
+            raise RuntimeError(missing)
+        self._reset()
+        self._p3('JOB_ADD_SEGMENTS SEGMENTS=%d:%.1f LAST=1' % (a, self.cfg['cal_first'] + self.cfg['cal_second']))
+        line = 'JOB_START LOAD_OUT=%.1f END_OUT=0 NAME=extruder_cal' % (load_out or self.cfg['cal_load_out'],)
+        m = ''.join(c for c in str(material or '') if c.isalnum())[:12] or 'PLA'
+        self._p3(line + ' MATERIALS=%d:%s' % (a, m))
+        self.state = 'cal_prepare'
+        self.cal = {'a': a, 'single': True, 'fed': 0., 'path_cal_id': self._job().get('path_cal_id')}
+        self._msg('P3 extruder calibration: the P3 feeds input %d towards the extruder' % (a,))
+    def _cal_result(self, save):
+        if self.state != 'cal_confirm':
+            raise RuntimeError('no calibration result to save')
+        if save:
+            self.store['to_extruder'], self.store['path'] = self.cal['result']
+            self.store['path_cal_id'] = self.cal['path_cal_id']
+            self._msg('P3 extruder calibration saved: encoder -> extruder %.1f mm, extruder -> nozzle %.1f mm'
+                      % (self.store['to_extruder'], self.store['path'] - self.store['to_extruder']))
+        else:
+            self._msg('P3 extruder calibration discarded: the stored lengths stay')
+        self._p3('JOB_CAL STATE=%s' % ('saved' if save else 'discarded',))
+        self.state = 'cal_finish'
     def cmd_push(self, length):
         # the P3 pushes the tip further (length > 0) or back (< 0, only before the extruder holds it)
         if (self._job().get('step') or '') == 'unclamp':
@@ -670,6 +729,19 @@ class Core:
         if 'to_extruder' not in self.cal:
             raise RuntimeError("SPLICER_COLOR_SEEN: feed with SPLICER_FEED first")
         j = self._job()
+        if self.cal.get('single'):
+            path = j.get('encoder')
+            if path is None:
+                raise RuntimeError("no encoder position from the P3")
+            if path <= self.cal['to_extruder']:
+                raise RuntimeError("nozzle %.0f mm not past the extruder %.0f mm" % (path, self.cal['to_extruder']))
+            self.cal['result'] = (round(self.cal['to_extruder'], 1), round(path, 1))
+            line = 'JOB_CAL TO_EXTRUDER=%.1f PATH=%.1f' % self.cal['result']
+            if self.calibrated():
+                line += ' OLD_TO_EXTRUDER=%.1f OLD_PATH=%.1f' % (self.store['to_extruder'], self.store['path'])
+            self._p3(line)
+            self.state = 'cal_confirm'
+            return
         jc = (j.get('joint_c') or [None])[0]
         if jc is None or j.get('encoder') is None:
             raise RuntimeError("SPLICER_COLOR_SEEN: no joint / encoder from the P3")
@@ -679,6 +751,7 @@ class Core:
                                % (path, self.cal['to_extruder']))
         self.store['path'] = round(path, 1)
         self.store['to_extruder'] = round(self.cal['to_extruder'], 1)
+        self.store['path_cal_id'] = self.cal['path_cal_id']
         self._p3('JOB_LOADED PATH=%.2f' % (path,))
         self.cal['e0'] = self.pr.get('live_e', 0.)
         self.cal['e'] = 0.
@@ -850,6 +923,14 @@ class Core:
             self.cmd_calibrate(int(params['a']), int(params['b']), load_out=params.get('load_out'),
                                material=params.get('material'))
             return 'calibration started: the P3 prepares the colour change'
+        if action == 'extruder_cal':
+            if printing:
+                raise RuntimeError('the printer prints: no calibration now')
+            self.cmd_extruder_cal(int(params['a']), load_out=params.get('load_out'), material=params.get('material'))
+            return 'calibration started: the P3 feeds the filament'
+        if action in ('cal_save', 'cal_discard'):
+            self._cal_result(action == 'cal_save')
+            return 'saved: cutting off' if action == 'cal_save' else 'discarded: cutting off'
         if action == 'grab_test':
             # +-1 mm on the extruder to see on the P3 encoder whether the gears hold the filament; with a cold
             # nozzle as a stepper move (FORCE_MOVE, [force_move] in p3_host.cfg): the tip is only in the gears
@@ -898,9 +979,12 @@ class Core:
             raise RuntimeError('the printer loads by itself now (%s)' % (self.state,))
         if action == 'color_seen':
             self.cmd_color_seen()
+            if self.state == 'cal_confirm':
+                return 'measured'
             if self.state == 'cal_scale':
                 return 'colour change saved: measuring the scale'
-            return 'colour change: saved once the encoder is steady'
+            return 'colour change: saved once the encoder is steady' if not self.cal.get('single') \
+                else 'measured once the encoder is steady'
         if action == 'loaded':
             self.cmd_loaded()
             return 'loaded: printing'
@@ -1117,6 +1201,9 @@ class Core:
     def _tick_cal_prepare(self, now):
         if self._job().get('state') == 'loading':
             self.state = 'cal_wait'
+            if self.cal.get('single'):
+                self._msg('P3 extruder calibration: go on at the P3 screen')
+                return
             self._msg('P3 calibration: SPLICER_PUSH LENGTH=<mm> until the filament end is at the extruder gears,'
                       ' then SPLICER_FEED LENGTH=<mm> until the colour changes at the nozzle, then SPLICER_COLOR_SEEN')
     def _tick_cal_finish(self, now):
@@ -1128,6 +1215,11 @@ class Core:
             return
         if self._job().get('state') == 'ended' and not self.unload_sent:
             self.unload_sent = True
+            tgt = self.pr.get('target')
+            if tgt is not None and tgt < (self.pr.get('min_extrude') or 170.):
+                # the nozzle was switched off meanwhile: no purge, the P3 asks to unclamp the tube
+                self._p3('JOB_CUTOFF')
+                return
             p, v = self.cfg['cutoff_purge'], self.cfg['cutoff_purge_speed']
             self._p3('JOB_CUTOFF WAIT=%.0f' % (p / v + 30.,))
             self._save_state()
@@ -1139,6 +1231,7 @@ class Core:
             self._msg('P3 calibration done: pull the rest of the filament out at the printer')
     def status(self):
         return {'state': self.state, 'calibrated': self.calibrated(), 'path': self.store.get('path'),
+                'cal_missing': self.cal_missing(),
                 'scale': self.store.get('scale'),
                 'to_extruder': self.store.get('to_extruder'), 'factor': round(min(self.factor, self.cap_factor), 3),
                 'paused_by_p3': self.paused_by_p3, 'reason': self.paused_reason, 'warnings': list(self.warnings),

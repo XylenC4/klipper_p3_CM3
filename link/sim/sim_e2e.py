@@ -365,6 +365,7 @@ def calibrate(store, a_true=1.01, step=20., late=3., screen=False):
     if screen:
         job.cmd_JOB_REQUEST(G(ACTION='calibrate', A=1, B=2, LOAD_OUT=P_GEAR - 100., MATERIAL='PLA'))
     else:
+        HOST.core.on_p3_status(job.get_status(clock.t), clock.t + HOFF)
         HOST.core.cmd_calibrate(1, 2)
     if screen:
         def push(mm): job.cmd_JOB_FEED(G(LENGTH=mm))

@@ -130,8 +130,8 @@ print('  off without a plan / section, for another file, for moves not from the 
 import tempfile
 fn = os.path.join(tempfile.mkdtemp(), 'a.gcode'); open(fn, 'wb').write(data)
 def link(cfg):
-    c = core.Core({}, {'path': 772.9, 'to_extruder': 629.5})
-    c.on_p3_status({'state': 'idle', 'capabilities': {'max_rate': 2.2, 'min_segment': 60.}}, 0.)
+    c = core.Core({}, {'path': 772.9, 'to_extruder': 629.5, 'path_cal_id': 'p1'})
+    c.on_p3_status({'state': 'idle', 'path_cal_id': 'p1', 'capabilities': {'max_rate': 2.2, 'min_segment': 60.}}, 0.)
     c.on_printer_status({'min_extrude': 180., 'tower': cfg}); c.on_print_start(fn, 0.)
     return c
 a, b = link(None), link(dict(CFG))

@@ -327,7 +327,10 @@ class P3Link:
         path = self._gcode_path(filename)
         def check():
             prep = self.core.prepare(path)      # kept for SPLICER_PRINT_START
-            return [prep['error']] if 'error' in prep else []
+            if 'error' in prep:
+                return [prep['error']]
+            missing = self.core.cal_missing() if prep.get('uses_p3') else None
+            return [missing] if missing else []
         try:
             errors = await asyncio.get_running_loop().run_in_executor(None, check)
         except Exception as e:
