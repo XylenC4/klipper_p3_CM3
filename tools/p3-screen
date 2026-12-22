@@ -31,6 +31,9 @@
 # 10 mm/s, motors off; tapping an input in the bar turns the cam to it (CAM_HOME first if needed); live encoder
 # and home_1 / home_2 / buffer min / max; locked while an input procedure runs or a calibration waits;
 # leaving the page switches the motors off.
+# "Menu" -> "Splice offset": the joint later (+) / earlier (-) than the tool change, -2 / -1 / -0.1 / +0.1 / +1 / +2 mm
+# (JOB_SPLICE_OFFSET, kept on the P3). Only the next print uses it: the running one keeps its plan. "Printer default"
+# goes back to splice_offset in the printer's moonraker.conf.
 # "Menu" (top right) -> "Touch calibration": targets in the four corners and the centre, one after the
 # other; the fit (scaling, inversion, axis swap) is shown with the error per target and can be saved to
 # p3_touch_calibration.cfg (included by printer.cfg; Klipper restarts). While that file is still marked
@@ -62,7 +65,7 @@ MENU_BTN = (620, 12, 788, 80)
 MARK_TIME, MARK_R = 2., 24             # circle where the panel was touched: s shown, radius
 # menu: scrolling list with a scrollbar
 MENU_ITEMS = [('Printer link calibration', 'calwiz'), ('Touch calibration', 'touch'), ('Path calibration', 'path'), ('Extruder calibration', 'ecal'), ('Manual move', 'manual'),
-              ('Cutter test', 'cutter'), ('Splice tuning', 'splice'), ('Usage', 'usage'), ('WiFi', 'wifi'),
+              ('Splice offset', 'offset'), ('Cutter test', 'cutter'), ('Splice tuning', 'splice'), ('Usage', 'usage'), ('WiFi', 'wifi'),
               ('Original firmware', 'restore')]
 MENU_BACK = (W - 200, 16, W - 24, 74)
 MENU_Y0, MENU_RH, MENU_ROWS = 90, 92, 4
@@ -134,6 +137,9 @@ ST_AGAIN = (570, 104, W - 24, 200)         # decision after a splice
 ST_PUSH = (570, 212, W - 24, 308)
 ST_NEW = (570, 196, W - 24, 296)           # after the push out: back to the settings
 # cutter test (p3_cutter): pulses forward / back, home, cut
+SO_STEPS = (-2., -1., -0.1, 0.1, 1., 2.)   # splice offset page: one button per step
+SO_BTN_Y, SO_BTN_W, SO_BTN_GAP = (250, 330), 112, 14
+SO_DEFAULT = (24, 350, 380, 410)
 CT_POWER = (0.3, 1.0, 0.1)
 CT_TIME = (20, 300, 20)
 CT_ROWS = [('power', 'Power', 130), ('time', 'Pulse ms', 186)]
@@ -401,6 +407,7 @@ class Screen:
         self.ct_power = 0.5                 # cutter test
         self.ct_time = 80
         self.ct_message = ''
+        self.so_message = ''                # splice offset page
         self.clear_pick = None              # filament in the path: 1 = home with cut, 0 = without, then the input
         self.st = {'heat': 0, 'compression': 3, 'cooling': 0, 'length': 200, 'out': 150}   # until Klipper's defaults are known
         self.st_done_seen = False           # the 'done' page was left with New: show the settings again
@@ -956,6 +963,9 @@ class Screen:
         if self.page == 'usage':
             self.touch_usage(kind, x, y)
             return
+        if self.page == 'offset':
+            self.touch_offset(kind, x, y)
+            return
         if self.page == 'restore':
             self.touch_restore(kind, x, y)
             return
@@ -1142,6 +1152,9 @@ class Screen:
                     self.st[k] = v
         elif key == 'usage':
             self.page = 'usage'
+        elif key == 'offset':
+            self.page = 'offset'
+            self.so_message = ''
         elif key == 'restore':
             self.page = 'restore'
             self.rs_stage, self.rs_msg = None, ''
@@ -1671,6 +1684,64 @@ class Screen:
             d.text((24, 400), self.rs_msg[:72], font=self.f_small, fill=(240, 110, 110))
             if len(self.rs_msg) > 72:
                 d.text((24, 428), self.rs_msg[72:144], font=self.f_small, fill=(240, 110, 110))
+    # splice offset for the next print (p3_job JOB_SPLICE_OFFSET; the printer host plans with it)
+    def so_status(self):
+        return self.job().get('splice_offset') or {}
+    def so_rects(self):
+        return [(24 + k * (SO_BTN_W + SO_BTN_GAP), SO_BTN_Y[0], 24 + k * (SO_BTN_W + SO_BTN_GAP) + SO_BTN_W, SO_BTN_Y[1])
+                for k in range(len(SO_STEPS))]
+    def touch_offset(self, kind, x, y):
+        if kind != 'tap':
+            return
+        if inside(MENU_BACK, x, y):
+            self.page = 'menu'
+            return
+        so = self.so_status()
+        if not so and 'splice_offset' not in self.job():
+            self.so_message = 'the P3 plugin has no splice offset (update klipper_p3_CM3)'
+            return
+        if self.running:
+            return
+        if inside(SO_DEFAULT, x, y):
+            self.so_message = ''
+            self.run('JOB_SPLICE_OFFSET DEFAULT=1', 'splice offset', timeout=20)
+            return
+        for r, step in zip(self.so_rects(), SO_STEPS):
+            if inside(r, x, y):
+                if so.get('next') is None and so.get('default') is None:
+                    self.so_message = 'the printer has not sent its splice offset yet (printer link not connected)'
+                    return
+                self.so_message = ''
+                self.run('JOB_SPLICE_OFFSET ADD=%.1f' % (step,), 'splice offset', timeout=20)
+                return
+    def draw_offset(self, d):
+        d.text((24, 16), 'Splice offset', font=self.f_big, fill=FG)
+        self.button(d, MENU_BACK, 'Back', (70, 70, 80))
+        so = self.so_status()
+        nxt, dflt, job = so.get('next'), so.get('default'), so.get('job')
+        val = nxt if nxt is not None else dflt
+        d.text((24, 92), 'next print:', font=self.f_small, fill=DIM)
+        t = '?' if val is None else '%+.1f mm' % (val,)
+        d.text((24, 116), t, font=load_font(64, True), fill=FG if val is not None else DIM)
+        src = ('set on the P3' if nxt is not None else 'printer default')
+        d.text((440, 132), src, font=self.f_small, fill=(120, 220, 120) if nxt is not None else DIM)
+        if nxt is not None and dflt is not None:
+            d.text((440, 160), 'printer default %+.1f mm' % (dflt,), font=self.f_small, fill=DIM)
+        d.text((24, 206), '+ joint later, - joint earlier than the tool change', font=self.f_small, fill=DIM)
+        busy = bool(self.running)
+        for r, step in zip(self.so_rects(), SO_STEPS):
+            self.button(d, r, ('%+.1f' if abs(step) < 1 else '%+.0f') % (step,), (60, 60, 66) if busy else
+                        ((150, 80, 50) if step < 0 else ACC))
+        self.button(d, SO_DEFAULT, 'Printer default', (60, 60, 66) if busy or nxt is None else (70, 70, 80))
+        if self.job().get('state') in JOB_ACTIVE:
+            d.text((400, 356), 'running print: %s' % ('?' if job is None else '%+.1f mm' % job,),
+                   font=self.f_mid, fill=FG)
+            d.text((400, 388), 'stays unchanged', font=self.f_small, fill=DIM)
+        else:
+            d.text((400, 368), 'used from the next print on', font=self.f_small, fill=DIM)
+        msg = self.so_message or (self.running + ' ...' if self.running else '') or self.message
+        d.text((24, 436), (msg or '')[:70], font=self.f_small,
+               fill=(240, 110, 110) if self.so_message else (240, 180, 60) if self.running else FG)
     def touch_usage(self, kind, x, y):
         if kind != 'tap':
             return
@@ -2960,7 +3031,7 @@ class Screen:
         d = self.ImageDraw.Draw(im)
         {'main': self.draw_main, 'menu': self.draw_menu, 'cal': self.draw_cal,
          'pcal': self.draw_path_cal, 'manual': self.draw_manual, 'wifi': self.draw_wifi,
-         'kbd': self.draw_kbd, 'splice': self.draw_splice, 'cutter': self.draw_cutter, 'usage': self.draw_usage, 'fw': self.draw_fw,
+         'kbd': self.draw_kbd, 'splice': self.draw_splice, 'cutter': self.draw_cutter, 'usage': self.draw_usage, 'offset': self.draw_offset, 'fw': self.draw_fw,
          'restore': self.draw_restore, 'calwiz': self.draw_calwiz, 'ecal': self.draw_ecal}[self.page](d)
         for x, y, until in self.live_marks():
             d.ellipse((x - MARK_R, y - MARK_R, x + MARK_R, y + MARK_R), outline=(0, 0, 0), width=7)
@@ -2986,7 +3057,7 @@ class Screen:
                            self.last_touch, self.cal_msg, self.live_marks(), self.flash if err else None, self.pc_stage, self.pc_input,
                            self.pc_message, self.pc_extra, self.wf_nets, sorted(self.wf_saved), self.wf_state,
                            self.wf_busy, self.wf_message, self.wf_top, self.kb_ssid, self.kb_text, self.kb_mode,
-                           self.kb_show, self.ct_power, self.ct_time, self.ct_message,
+                           self.kb_show, self.ct_power, self.ct_time, self.ct_message, self.so_message,
                            self.status.get('p3_cutter'), self.menu_top, self.st, self.st_inputs, self.st_pick, self.st_message,
                            self.st_tube_ok, self.st_done_seen, self.st_step, self.st_finishing, self.status.get('p3_splice'),
                            [(self.status.get('gcode_button ' + k) or {}).get('state') for k in ('home_1', 'home_2')] if self.page == 'splice' else None,

@@ -43,6 +43,9 @@
 #
 # Commands (all answer at once, the work runs in the background):
 #   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
+#   JOB_SPLICE_OFFSET [ADD=<mm>] [SET=<mm>] [DEFAULT=1]: the splice offset for the NEXT print (screen: Menu > Splice
+#     offset), kept in p3_splice_offset.json next to printer.cfg (no restart); the printer host plans the next print
+#     with it (DEFAULT=1: its own splice_offset from moonraker.conf again). The running print keeps its plan.
 #   JOB_START [MATERIALS=<in>:<name>,...] [LEAD=0] [SCALE=<a>] [LOAD_OUT=<mm>] [END_OUT=<mm>] [NAME=<id>]
 #   JOB_LOADED [NOZZLE=<c>] | [PATH=<encoder to nozzle mm>]   tip loaded, the print starts at E=0
 #   JOB_SYNC E=<consumed mm>                                  printer plan position (also the heartbeat)
@@ -58,11 +61,13 @@
 #   JOB_STATUS
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging, random, math, re
+import logging, random, math, re, os, json
 from . import p3_inputs
 
 ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending')
 LOCKED = ACTIVE + ('ended', 'aborted', 'error', 'unloading')
+
+OFFSET_MAX = 50.                # mm: largest splice offset JOB_SPLICE_OFFSET takes
 
 class P3Job:
     def __init__(self, config):
@@ -186,6 +191,15 @@ class P3Job:
         self.req_session = '%08x' % (random.getrandbits(32),)
         self.host_info = {}             # the printer host's nozzle data (JOB_HOST), for the screen
         self.host_seen = None
+        # splice offset for the next print (None: the printer host's own from moonraker.conf), and the running job's
+        try:
+            cfg_file = self.printer.get_start_args()['config_file']
+        except (AttributeError, KeyError):
+            cfg_file = None                 # (simulation: kept in memory only)
+        self.offset_file = (None if cfg_file is None else
+                            os.path.join(os.path.dirname(os.path.abspath(cfg_file)), 'p3_splice_offset.json'))
+        self.offset_next = self._offset_load()
+        self.job_offset = None
         self.segments = []              # [[input (0-based), length E]]
         self.plan_complete = False
         self.scale_review = None        # scale fitted by the last job, not saved yet: the screen asks to save / discard
@@ -198,8 +212,49 @@ class P3Job:
         for cmd in ('JOB_ADD_SEGMENTS', 'JOB_START', 'JOB_LOADED', 'JOB_SYNC', 'JOB_REF', 'JOB_FEED', 'JOB_REQUEST',
                     'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
-                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD', 'JOB_LOAD_CONTINUE'):
+                    'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD', 'JOB_LOAD_CONTINUE',
+                    'JOB_SPLICE_OFFSET'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
+    def _offset_load(self):
+        if self.offset_file is None:
+            return None
+        try:
+            with open(self.offset_file) as f:
+                v = json.load(f).get('splice_offset')
+            return None if v is None else round(float(v), 1)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+    def _offset_save(self):
+        if self.offset_file is None:
+            return
+        tmp = self.offset_file + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({'splice_offset': self.offset_next}, f)
+        os.replace(tmp, self.offset_file)
+    cmd_JOB_SPLICE_OFFSET_help = ("Splice offset for the next print (the running one keeps its plan): JOB_SPLICE_OFFSET"
+                                  " [ADD=<mm>] [SET=<mm>] [DEFAULT=1]")
+    def cmd_JOB_SPLICE_OFFSET(self, gcmd):
+        host = self.host_info.get('offset')
+        if gcmd.get_int('DEFAULT', 0):
+            v = None
+        else:
+            v = gcmd.get_float('SET', None)
+            if v is None:
+                base = self.offset_next if self.offset_next is not None else (host or 0.)
+                v = base + gcmd.get_float('ADD', 0.)
+            if abs(v) > OFFSET_MAX + 1e-9:
+                raise gcmd.error("JOB_SPLICE_OFFSET: %.1f mm, at most +-%.0f" % (v, OFFSET_MAX))
+            v = round(v, 1) + 0.               # (no -0.0)
+        old = self.offset_next
+        self.offset_next = v
+        try:
+            self._offset_save()
+        except OSError as e:
+            self.offset_next = old
+            raise gcmd.error("JOB_SPLICE_OFFSET: cannot save %s: %s" % (self.offset_file, e))
+        gcmd.respond_info("JOB: splice offset for the next print %s" % (
+            '%+.1f mm' % v if v is not None else "the printer's own (%s)"
+            % ('%+.1f mm' % host if host is not None else 'moonraker.conf'),))
     def _connect(self):
         self.inp = self.printer.lookup_object('p3_inputs')
         self.sp = self.printer.lookup_object('p3_splice')
@@ -1557,6 +1612,7 @@ class P3Job:
                 raise gcmd.error("JOB_START: bad material '%s' (input:name)" % (part,))
             self.materials[int(m.group(1)) - 1] = m.group(2)
         self.lead = gcmd.get_float('LEAD', 0., minval=0., maxval=5000.)
+        self.job_offset = gcmd.get_float('SPLICE_OFFSET', None)    # the offset the host planned this job with
         self.n0 = self.lead
         self.scale = gcmd.get_float('SCALE', self.scale_default, minval=1. - self.max_scale_dev,
                                     maxval=1. + self.max_scale_dev)
@@ -1719,7 +1775,8 @@ class P3Job:
         # ASK=2: the extruder did not take the filament: try again (JOB_REQUEST ACTION=load_retry) or stop
         self.host_info = {'nozzle': gcmd.get_float('NOZZLE', None), 'target': gcmd.get_float('TARGET', None),
                           'min': gcmd.get_float('MIN', None), 'printing': bool(gcmd.get_int('PRINTING', 0)),
-                          'heat': gcmd.get_float('HEAT', 0.), 'ask': gcmd.get_int('ASK', 0)}
+                          'heat': gcmd.get_float('HEAT', 0.), 'ask': gcmd.get_int('ASK', 0),
+                          'offset': gcmd.get_float('OFFSET', None)}     # its splice_offset (moonraker.conf)
         self.host_seen = self.reactor.monotonic()
     cmd_JOB_SHIFT_help = "The printer extruded E mm outside the plan (macros): the joints not cut yet move by it:" \
                          " JOB_SHIFT E=<mm>"
@@ -2198,6 +2255,8 @@ class P3Job:
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
+            'splice_offset': {'next': self.offset_next, 'job': self.job_offset,
+                              'default': self.host_info.get('offset')},
             'ref_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
             'ref_pending': [[x['id'], round(x['t'], 3)] for x in self.events
                             if not x['exact'] and x['t'] > eventtime - 30.][-5:],
