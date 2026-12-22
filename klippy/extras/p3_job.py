@@ -150,6 +150,13 @@ class P3Job:
         # outgoing_gear - splice_at + gear_clearance is raised to that (status capabilities: min_segment_raised)
         self.min_segment = self.min_segment_cfg = config.getfloat('min_segment', 80., above=0.)
         self.gear_clearance = config.getfloat('gear_clearance', 2.3, minval=0.)
+        # feed check: over feed_check_window mm of printer E the filament at the encoder must move at least
+        # feed_check_ratio of what the printer took (an extruder slipping on a bad splice, a jam), else status
+        # feed_stall (the printer host pauses the print). Only while string passes the encoder: loaded, and after
+        # the last cut until the tail is expected at the encoder (plan E of the tail - the printer's PATH encoder ->
+        # nozzle, less feed_check_window; without PATH: until the last cut). 0: off
+        self.feed_window = config.getfloat('feed_check_window', 50., minval=0.)
+        self.feed_ratio = config.getfloat('feed_check_ratio', 0.5, minval=0., maxval=1.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
         self.splice_time_default = config.getfloat('splice_time', 40., above=0.)
         self.sync_timeout = config.getfloat('sync_timeout', 10., above=0.)
@@ -293,6 +300,10 @@ class P3Job:
         self.end_request = False
         self.splice_head0 = None        # drive head when the current splice started (its push progress)
         self.end_cut = None             # None | 'push' (last cut made, piece leaving the P3) | 'done'
+        self.feed_samples = []          # feed check: [(E, encoder raw mm)] over the last feed_check_window of E
+        self.feed_stall = None          # the last one: {'n', 'e', 'printer', 'moved', 'ratio'}
+        self.feed_stall_n = 0
+        self.last_cut_c = None          # string coordinate of the tail the last cut made
         self.push_ok = False            # JOB_PUSH_OUT: the tube is unclamped, push the cut piece out completely
         self.end_left = 0.              # mm the cut piece still has to move to leave the outgoing gear
         self.end_trig = None            # the input's home_1 trigger after the last cut (parked once clear)
@@ -747,6 +758,55 @@ class P3Job:
         ev = {'id': self.ref_seq, 't': eventtime, 'e': round(e, 2), 'f': None, 'used': False, 'kind': 'enc',
               'exact': False, 'enc': self._enc_raw()}
         self._add_event(ev)
+    def _feed_check(self, eventtime):
+        s = self.feed_samples
+        if self.feed_window <= 0. or not self.loaded or self.state != 'running' or self.inp.encoder is None:
+            del s[:]                        # (paused, loading: a new window afterwards)
+            return
+        e = self._e_at(eventtime)
+        if e is None:
+            return
+        if self.end_cut is not None:
+            stop = self._tail_at_encoder_e()
+            if stop is None or e > stop - self.feed_window:
+                del s[:]                    # the tail passes the encoder: the rest in the tube feeds the printer
+                return
+        enc = self._enc_raw()
+        if s and e < s[-1][0] - 5.:
+            del s[:]                        # E went far back (a new sync base): start over
+        if not s or e - s[-1][0] >= 2.:
+            s.append((e, enc))
+        k = None
+        for i in range(len(s) - 1, -1, -1):
+            if e - s[i][0] >= self.feed_window:
+                k = i
+                break
+        if k is None:
+            return
+        del s[:k]
+        de = e - s[0][0]
+        want = de * self.scale                       # string the printer took
+        got = (enc - s[0][1]) * (self.enc_k or 1.)   # string that passed the encoder
+        ratio = got / want if want > 0. else 1.
+        if ratio >= self.feed_ratio:
+            return
+        self.feed_stall_n += 1
+        self.feed_stall = {'n': self.feed_stall_n, 'e': round(e, 1), 'printer': round(want, 1),
+                           'moved': round(got, 1), 'ratio': round(ratio, 2)}
+        self.warnings['feed'] = ("filament not feeding at E %.0f: the printer took %.0f mm, the filament at the P3"
+                                 " moved %.0f mm (extruder slipping on a splice? a jam?)" % (e, want, got))
+        logging.warning("p3_job: feed check: %s", self.warnings['feed'])
+        del s[:]                            # one alarm per stall: a new full window first
+    def _tail_at_encoder_e(self):
+        # printer E at which the last cut's tail passes the encoder (None: not known)
+        path = (self.stored_cal or {}).get('path')
+        if self.last_cut_c is None or not path:
+            return None
+        P = self._plan_total()
+        a = self._target_c(P + 1.) - self._target_c(P)
+        if a <= 0.:
+            return None
+        return P + (self.last_cut_c - self._target_c(P)) / a - path / self.scale
     # buffer_min calibration
     def _cal_rate(self):
         # string mm/s the printer may take: its peak over the last calibration_rate_window s (a purge tower
@@ -1054,6 +1114,7 @@ class P3Job:
             else:
                 self.warnings.pop('plan', None)
             self._track_point(eventtime)
+            self._feed_check(eventtime)
         return eventtime + 0.5
     # stop
     def _check_stop(self):
@@ -2064,6 +2125,7 @@ class P3Job:
         tail, self.end_trig = sp._cut(a)
         self.end_left = sp.outgoing_gear + sp.grip - tail
         self.end_cut = 'push'
+        self.last_cut_c = sp.head - tail
         logging.info("p3_job: last cut at c %.2f, piece %.1f mm to push out", sp.head - tail, self.end_left)
     def _end_push_step(self, stand=False):
         # one step of pushing the last cut piece out (outgoing drive only), never past the fill level.
@@ -2245,6 +2307,7 @@ class P3Job:
                 k: self.scale_review[k] for k in ('new', 'old', 'n')},
             'state': self.state, 'step': self.step, 'message': self.message, 'error': self.error,
             'warnings': dict(self.warnings), 'name': self.job_name, 'paused': self.paused,
+            'feed_stall': self.feed_stall,
             'loaded': self.loaded, 'segments': len(self.segments), 'plan_complete': self.plan_complete,
             'plan_total': round(self._plan_total(), 1), 'segment': seg_idx + 1 if self.segments else 0,
             'segment_inputs': [s[0] + 1 for s in self.segments][:200],
