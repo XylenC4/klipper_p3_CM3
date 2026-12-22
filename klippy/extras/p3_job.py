@@ -2257,7 +2257,8 @@ class P3Job:
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
             'splice_offset': {'next': self.offset_next, 'job': self.job_offset,
                               'default': self.host_info.get('offset')},
-            'ref_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events if x['e'] is not None][-100:],
+            'ref_events': [[x['e'], x['f'], 1 if x['used'] else 0] for x in self.events
+                           if x['e'] is not None and x.get('kind') != 'enc'][-100:],   # buffer references only
             'ref_pending': [[x['id'], round(x['t'], 3)] for x in self.events
                             if not x['exact'] and x['t'] > eventtime - 30.][-5:],
             'ref_exact': len([x for x in self.events if x['exact']]),

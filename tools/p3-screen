@@ -2797,7 +2797,7 @@ class Screen:
             if de >= PLOT_WINDOW:
                 act.append((steps[i][0], 100. * dn / (scale * de)))
         # pings: [E, drive head, used]; a value from each used one to the one before
-        refs = sorted([r for r in (j.get('ref_events') or []) if r[0] is not None], key=lambda r: r[0])
+        refs = sorted([r for r in (j.get('ref_events') or []) if r[0] is not None and r[1] is not None], key=lambda r: r[0])
         used = [r for r in refs if r[2]]
         ping = []
         for p, q in zip(used, used[1:]):
