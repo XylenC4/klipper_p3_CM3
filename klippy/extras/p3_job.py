@@ -145,7 +145,11 @@ class P3Job:
         self.hold_margin = config.getfloat('hold_margin', 5., minval=0.)
         self.back_min = config.getfloat('back_min', 5., minval=0.)
         self.back_slip = config.getfloat('back_slip', 5., above=0.)
-        self.min_segment = config.getfloat('min_segment', 80., above=0.)
+        # colour piece after the first one: while the next joint is spliced (stopped), the one before sits at
+        # splice_at + piece and must already be past the outgoing gear, never stopped in its nip. min_segment below
+        # outgoing_gear - splice_at + gear_clearance is raised to that (status capabilities: min_segment_raised)
+        self.min_segment = self.min_segment_cfg = config.getfloat('min_segment', 80., above=0.)
+        self.gear_clearance = config.getfloat('gear_clearance', 2.3, minval=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
         self.splice_time_default = config.getfloat('splice_time', 40., above=0.)
         self.sync_timeout = config.getfloat('sync_timeout', 10., above=0.)
@@ -260,6 +264,12 @@ class P3Job:
         self.sp = self.printer.lookup_object('p3_splice')
         self.cutter = self.printer.lookup_object('p3_cutter')
         self.usage = self.printer.lookup_object('p3_usage', None)
+        gear_min = self.sp.outgoing_gear - self.sp.splice_at + self.gear_clearance
+        self.min_segment = max(self.min_segment_cfg, gear_min)
+        if self.min_segment > self.min_segment_cfg:
+            logging.warning("p3_job: min_segment %.1f raised to %.1f: the joint before would stop in the outgoing gear"
+                            " (splice_at %.1f, outgoing_gear %.1f, gear_clearance %.1f)", self.min_segment_cfg,
+                            self.min_segment, self.sp.splice_at, self.sp.outgoing_gear, self.gear_clearance)
     def _ready(self):
         self.reactor.update_timer(self.timer, self.reactor.NOW)
     def _reset_job(self):
@@ -2168,6 +2178,8 @@ class P3Job:
         usable = max(0., self._buf_max() - self._buf_min() - self.refill_margin)
         return {'feed_speed': self._refill_v(), 'splice_time': round(t, 1), 'buffer_usable': round(usable, 1),
                 'max_rate': round(usable / t, 2) if t > 0. else 0., 'min_segment': self.min_segment,
+                'min_segment_raised': (round(self.min_segment_cfg, 1) if self.min_segment > self.min_segment_cfg
+                                       else None),
                 'first_min': round(self._first_min(), 1) if self.sp is not None else None}
     def get_status(self, eventtime):
         if self.inp is None or self.sp is None:
