@@ -145,7 +145,7 @@ class P3Job:
         self.hold_margin = config.getfloat('hold_margin', 5., minval=0.)
         self.back_min = config.getfloat('back_min', 5., minval=0.)
         self.back_slip = config.getfloat('back_slip', 5., above=0.)
-        self.min_segment = config.getfloat('min_segment', 60., above=0.)
+        self.min_segment = config.getfloat('min_segment', 80., above=0.)
         self.lookahead_warn = config.getfloat('lookahead_warning', 300., minval=0.)
         self.splice_time_default = config.getfloat('splice_time', 40., above=0.)
         self.sync_timeout = config.getfloat('sync_timeout', 10., above=0.)
