@@ -207,6 +207,11 @@ class P3Job:
         self.cal_count = 0
         self.min_since = None           # buffer_min pressed since (monitor)
         self.fit = None
+        # string between the nozzle and the drive head at a buffer reference (fit line b - n0, taken at the first
+        # fit): the joint targets follow the fitted line itself, so a scale that drifts along the print (filament
+        # diameter, gear bite) is followed where the print is, not applied to the whole plan from the start
+        self.fit_d = None
+        self.fit_line = None            # (a, b) of the last accepted fit
         self.syncs = []                 # [(monotonic, E)]
         self.last_e = None
         self.enc_track = []             # [[E, encoder]] (every >= 10 mm of E)
@@ -353,6 +358,9 @@ class P3Job:
     def _plan_total(self):
         return sum(s[1] for s in self.segments)
     def _target_c(self, J):
+        if self.fit_line is not None and self.fit_d is not None:
+            a, b = self.fit_line
+            return a * J + b - self.fit_d
         return self.n0 + self.scale * J
     def _next_joint(self):
         # target from the absolute plan position: a scale change moves it by the whole error so far (no material
@@ -663,18 +671,54 @@ class P3Job:
                 return
             self.reactor.pause(now + 0.02)
     def _add_event(self, ev):
-        if self.fit is not None and abs(ev['f'] - (self.fit['a'] * ev['e'] + self.fit['b'])) > self.outlier:
-            ev['outlier'] = True
-            self.events.append(ev)
-            bad = [x for x in self.events[-3:] if x.get('outlier')]
-            self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
-                ev['f'] - (self.fit['a'] * ev['e'] + self.fit['b']),)
-            if len(bad) >= 3:
-                self.warnings['outlier'] = "3 buffer references in a row off the fit: slip?"
-            return
-        ev['used'] = True
         self.events.append(ev)
-        self.warnings.pop('outlier', None)
+        self._judge_event(ev)
+    def _judge_event(self, ev):
+        # use a reference unless it is off the fit (slip, bad E); 3 in a row off the fit that agree with each
+        # other mean the relation itself changed (scale drift, a slip that stays): the fit restarts on them,
+        # otherwise every later reference would be rejected too and the joints drift with the frozen fit
+        fit = self.fit
+        if fit is None or abs(ev['f'] - (fit['a'] * ev['e'] + fit['b'])) <= self.outlier:
+            ev['used'] = True
+            ev.pop('outlier', None)
+            self.warnings.pop('outlier', None)
+            self._fit()
+            return
+        ev['outlier'] = True
+        self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
+            ev['f'] - (fit['a'] * ev['e'] + fit['b']),)
+        tail = []
+        for x in reversed(self.events):
+            if x['e'] is None:
+                continue
+            if not x.get('outlier'):
+                break
+            tail.insert(0, x)
+        if len(tail) < 3:
+            return
+        pts = [(x['e'], x['f']) for x in tail]
+        n = len(pts)
+        me = sum(p[0] for p in pts) / n
+        mf = sum(p[1] for p in pts) / n
+        see = sum((p[0] - me) ** 2 for p in pts)
+        if see <= 0.:
+            return
+        k = (self.ref_sigma / self.scale_sigma) ** 2
+        a = (sum((p[0] - me) * (p[1] - mf) for p in pts) + k * fit['a']) / (see + k)
+        b = mf - a * me
+        if max(abs(p[1] - (a * p[0] + b)) for p in pts) > self.outlier / 2.:
+            self.warnings['outlier'] = "%d buffer references in a row off the fit and scattered: slip?" % (n,)
+            return
+        logging.info("p3_job: %d buffer references in a row %.1f mm off the fit: the fit restarts on them",
+                     n, ev['f'] - (fit['a'] * ev['e'] + fit['b']))
+        for x in self.events:
+            if x['used'] and x not in tail:
+                x['used'] = False
+                x['superseded'] = True
+        for x in tail:
+            x['used'] = True
+            x.pop('outlier', None)
+        self.warnings['outlier'] = "the fit restarted on the last %d buffer references (scale drift or slip)" % (n,)
         self._fit()
     def _correct_event(self, ev, e):
         # the printer's E at the reference time replaces the estimate in place (the fit window order stays):
@@ -684,15 +728,7 @@ class P3Job:
         ev['used'] = False
         ev.pop('outlier', None)
         self._fit()
-        fit = self.fit
-        if fit is not None and abs(ev['f'] - (fit['a'] * ev['e'] + fit['b'])) > self.outlier:
-            ev['outlier'] = True
-            self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
-                ev['f'] - (fit['a'] * ev['e'] + fit['b']),)
-            return
-        ev['used'] = True
-        self.warnings.pop('outlier', None)
-        self._fit()
+        self._judge_event(ev)
     def _fit(self):
         pts = [(x['e'], x['f']) for x in self.events if x['used']][-self.fit_window:]
         if len(pts) < 2 or pts[-1][0] - pts[0][0] < self.fit_min_span:
@@ -716,6 +752,10 @@ class P3Job:
             return
         self.warnings.pop('scale', None)
         self.scale = a
+        if self.loaded:
+            if self.fit_d is None:
+                self.fit_d = b - self.n0
+            self.fit_line = (a, b)
     # monitor (0.5 s): drain rate, starvation, heartbeat, encoder track
     def _monitor(self, eventtime):
         if self.state in ACTIVE and self.inp is not None and self.inp.encoder is not None:
@@ -1268,11 +1308,20 @@ class P3Job:
         prev_segments = self.segments
         self.segments = segs
         err = self._check_plan(first=self.state != 'idle')     # idle: LEAD comes with JOB_START
-        if err is None and self.state in ACTIVE and self.sp.head > 0.:
-            # the next joint must still be ahead of the blade
-            nj = self._next_joint()
-            if nj is not None and nj[0] < self._blade_c() - 0.5:
-                err = "too late, the blade is already %.0f mm past the next joint" % (self._blade_c() - nj[0],)
+        if err is None and self.state in ACTIVE and self.sp.head > 0. and prev_segments:
+            # the joint the new segments add at the old plan end must still be ahead of the blade. Only that one:
+            # the joints already planned are not changed by appending, and the blade passes a joint's target for a
+            # moment in every splice cycle (cut position, align, push), so checking the next joint refused chunks
+            # at random and the rest of the plan was lost
+            t = self._joint_targets()
+            k = len(prev_segments) - 1
+            if k < len(t) and k >= self.joints_made:
+                c = self._target_c(t[k][0])
+                if self.joint_c and k == self.joints_made and k > 0:
+                    c = max(c, self.joint_c[-1] + self.min_segment)
+                if c < self._blade_c() - 0.5:
+                    err = "too late, the blade is already %.0f mm past the joint at the end of the plan" % (
+                        self._blade_c() - c,)
         if err is not None:
             self.segments = prev_segments
             raise gcmd.error("JOB_ADD_SEGMENTS: " + err)
