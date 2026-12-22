@@ -25,8 +25,21 @@
 #     printer's current rate plus calibration_clearance, so the buffer is full again before the cut (an
 #     empty buffer at a splice stalls the print). Checked again while draining; otherwise skipped.
 #   max: every rising buffer_max edge during a refill is a reference point.
-# A straight-line fit over the reference points gives the scale a (the encoder is only shown as a second,
-# continuous track).
+#   Forced (calibration_force_interval): at the latest every 3000 mm of E a buffer_min reference also when the
+#     segments are too short for the normal one: the refill before the next cut only goes up to
+#     calibration_force_level, the printer slowed to calibration_force_rate meanwhile; the splice then runs on
+#     the low buffer with the printer slowed or paused as after any splice.
+# The scale (the slope) comes from a straight-line fit over the reference points (with the encoder track: those
+# of the last fit_ref_span mm of E). The joints follow that line, not n0 + a * J from the start: the scale drifts
+# along a spool (0.911 -> 0.918 over 22 m on the real machine).
+# Encoder track (encoder_track): the outlet encoder counts the string the printer takes, in its own mm. Every
+# buffer_min reference measures the drive mm per encoder mm (encoder_scale) against an earlier one: the buffer
+# level is the same at both, so what the drive fed went out through the encoder. That scale corrects the buffer
+# level estimate (a drifting encoder does not drain or overfill the buffer between references), and turns the
+# encoder into a point for the fit every encoder_ref_interval mm of E. The track only gives the line's offset
+# (where the string is now, the drift since the last reference), never its slope: an encoder that slips more
+# or less than when its scale was measured (retractions) costs its error times the distance to the next
+# reference, not a tilted line metres ahead.
 #
 # Commands (all answer at once, the work runs in the background):
 #   JOB_ADD_SEGMENTS SEGMENTS=<in>:<len>[,<in>:<len>...] [LAST=0|1]   (before or during the job)
@@ -62,6 +75,24 @@ class P3Job:
         # reference is (mm): the fit pulls towards the start scale until the references span enough E
         self.scale_sigma_default = config.getfloat('scale_sigma', 0.02, above=0.)
         self.ref_sigma = config.getfloat('reference_sigma', 0.5, above=0.)
+        # encoder track: between the buffer_min references the outlet encoder follows the string (a point every
+        # encoder_ref_interval mm of E: the joints' line offset, see _fit). It counts in its own mm: every
+        # buffer_min reference measures the drive mm per encoder mm (encoder_scale) against the one before (same
+        # buffer level at both: what the drive fed went out through the encoder); the buffer level estimate uses
+        # it too, so a drifting encoder does not drain or overfill the buffer between references
+        self.track_on = config.getboolean('encoder_track', True)
+        self.enc_ref_interval = config.getfloat('encoder_ref_interval', 100., above=10.)
+        self.enc_k_default = config.getfloat('encoder_scale', 1.0, minval=0.8, maxval=1.2)
+        self.enc_k_span = config.getfloat('encoder_scale_span', 500., above=0.)
+        self.enc_k_dev = config.getfloat('encoder_scale_deviation', 0.05, above=0., maxval=0.2)
+        # forced buffer_min reference: at the latest calibration_force_interval mm of E after the last one (0: off),
+        # also when the segments are too short for the normal one; the printer may then take only
+        # calibration_force_rate string mm/s while the buffer refills (at least a quarter of its recent peak: the host
+        # slows it to min_factor at most), so the buffer is full again before the next cut
+        self.cal_force_interval = config.getfloat('calibration_force_interval', 3000., minval=0.)
+        self.cal_force_rate = config.getfloat('calibration_force_rate', 1., above=0.)
+        self.cal_force_clearance = config.getfloat('calibration_force_clearance', 15., minval=0.)
+        self.cal_force_level = config.getfloat('calibration_force_level', 50., above=0.)
         # speeds: FEED_TEST on the unit 2026-12-17 found no slip from 3 to 60 mm/s both ways (both drives)
         self.feed_speed = config.getfloat('feed_speed', 30., above=0.)
         self.refill_speed = config.getfloat('refill_speed', 80., above=0.)
@@ -115,6 +146,10 @@ class P3Job:
         self.sync_timeout = config.getfloat('sync_timeout', 10., above=0.)
         self.fit_min_events = config.getint('fit_min_events', 3, minval=2)
         self.fit_window = config.getint('fit_window', 20, minval=3)
+        # with the encoder track: the slope from the buffer references of the last fit_ref_span mm of E, the offset
+        # from the last encoder_offset_points track points
+        self.fit_ref_span = config.getfloat('fit_ref_span', 6000., above=100.)
+        self.track_offset_n = config.getint('encoder_offset_points', 5, minval=1)
         self.fit_min_span = config.getfloat('fit_min_span', 150., above=0.)
         # two references already give the scale when they are this far apart (+-0.5 mm each over 500 mm:
         # +-0.15 %); with short segments a third one can take half the print (calibrations wait for a gap)
@@ -211,7 +246,14 @@ class P3Job:
         # fit): the joint targets follow the fitted line itself, so a scale that drifts along the print (filament
         # diameter, gear bite) is followed where the print is, not applied to the whole plan from the start
         self.fit_d = None
+        self.fit_d_id = None            # the buffer reference it was taken from (again when its exact E comes)
         self.fit_line = None            # (a, b) of the last accepted fit
+        self.enc_k = self.enc_k_default # drive mm per encoder mm (encoder track, buffer level)
+        self.enc_k_n = 0                # buffer_min reference pairs it was measured from
+        self.track_e = None             # E of the last encoder track point
+        self.cal_forced = False         # the running buffer_min calibration is a forced one
+        self.force_refill = False       # after a forced reference: the printer slow until the buffer is refilled
+        self.cal_force_count = 0
         self.syncs = []                 # [(monotonic, E)]
         self.last_e = None
         self.enc_track = []             # [[E, encoder]] (every >= 10 mm of E)
@@ -292,7 +334,14 @@ class P3Job:
             return None
         level = self._level()
         if self.splice_started is not None:
+            self.force_refill = False
             return self._splice_limit(level, now - self.splice_started, self.sp.head - self.splice_head0)
+        if self.force_refill:
+            # after a forced buffer_min reference: slow until the buffer is back at its fill level before the cut
+            if level >= self._fill_target() - self._splice_push() - self.refill_margin:
+                self.force_refill = False
+            else:
+                return self._force_rate()
         lead = self.slow_lead * max(self._cal_rate(), 1.)      # (its recent peak: after a slow splice the rate rises)
         if self.cal_draining:
             if level <= self._buf_min() + self.buffer_threshold + lead:
@@ -449,13 +498,17 @@ class P3Job:
     # buffer
     def _enc(self):
         return self.inp.encoder.get_position()
+    def _enc_raw(self):
+        # encoder mm without the offset (zeroed while loading): one continuous track over the whole job
+        enc = self.inp.encoder
+        return enc.steps * getattr(enc, 'sign', 1.) / enc.pulses_per_mm
     def _pressed(self, btn):
         return btn is not None and btn.get_status()['state'] == 'PRESSED'
     def _level(self):
         r = self.ref
         if r is None:
             return None
-        lv = r['level'] + (self.sp.head - r['head']) - (self._enc() - r['enc'])
+        lv = r['level'] + (self.sp.head - r['head']) - self.enc_k * (self._enc() - r['enc'])
         # never against the sensors: buffer_max pressed = at least its level, buffer_min pressed = at most its
         # level (the estimate drifts with encoder slips or a free tip that did not move as fed): re-anchored
         # (printing only, buffer_max mode also while loading: in buffer_min mode the first start calibration
@@ -553,17 +606,82 @@ class P3Job:
             # still pressed (above its release point): full, but no exact edge; min mode: level only
             return
         self._reference(t, f, 'max')
-    def _reference(self, t, f, kind):
+    def _reference(self, t, f, kind, enc=None):
         # E at t estimated from the syncs; the printer host answers with its exact E at t (JOB_REF)
         e = self._e_at(t) if self.loaded else None
         self.ref_seq += 1
         ev = {'id': self.ref_seq, 't': t, 'e': None if e is None else round(e, 2), 'f': round(f, 2), 'used': False,
-              'kind': kind, 'exact': False}
+              'kind': kind, 'exact': False, 'enc': enc}
+        if kind == 'min' and enc is not None and self.loaded:
+            self._min_anchor(ev)
         if e is not None:
             self._add_event(ev)
         else:
             self.events.append(ev)
-        logging.info("p3_job: buffer_%s reference at head %.2f E %s", kind, f, ev['e'])
+        logging.info("p3_job: buffer_%s reference at head %.2f E %s encoder %s (scale %.5f)", kind, f, ev['e'],
+                     None if enc is None else round(enc, 2), self.enc_k)
+    # encoder track
+    def _anchors(self):
+        return [x for x in self.events if x['kind'] == 'min' and x.get('enc') is not None and not x.get('outlier')]
+    def _min_anchor(self, ev):
+        # a new buffer_min reference: the encoder scale against an earlier one (same level), the track points
+        # since the last one are placed between both now (they are judged again)
+        an = self._anchors()
+        k = None
+        for p in reversed(an):
+            if ev['enc'] - p['enc'] >= self.enc_k_span:
+                k = (ev['f'] - p['f']) / (ev['enc'] - p['enc'])
+                break
+        if k is not None:
+            if abs(k - self.enc_k_default) > self.enc_k_dev:
+                self.warnings['encoder'] = "encoder scale %.4f off %.4f by more than %.2f: not used" % (
+                    k, self.enc_k_default, self.enc_k_dev)
+            else:
+                self.warnings.pop('encoder', None)
+                self.enc_k = k
+                self.enc_k_n += 1
+        last = an[-1]['enc'] if an else None
+        for x in self.events:
+            if x['kind'] == 'enc' and (last is None or x['enc'] >= last):
+                x.pop('outlier', None)
+                x['used'] = x['e'] is not None
+    def _track_f(self, ev):
+        # drive coordinate (head at buffer_min) a track point stands for: between the buffer_min references around
+        # it in proportion, after the last one with the encoder scale; None before the first one
+        prev = nxt = None
+        for p in self._anchors():
+            if p['enc'] <= ev['enc']:
+                prev = p
+            elif nxt is None:
+                nxt = p
+        if prev is None:
+            return None
+        if nxt is not None and nxt['enc'] - prev['enc'] > 1.:
+            return prev['f'] + (ev['enc'] - prev['enc']) * (nxt['f'] - prev['f']) / (nxt['enc'] - prev['enc'])
+        if not self.enc_k_n:
+            # past the last reference only with an encoder scale this job measured: an encoder 0.3 % off (another
+            # spool, slips) tilts the fit, and the joints are cut metres ahead (10 mm and more); the next buffer_min
+            # reference places these points
+            return None
+        return prev['f'] + self.enc_k * (ev['enc'] - prev['enc'])
+    def _ev_f(self, ev):
+        return self._track_f(ev) if ev['kind'] == 'enc' else ev['f']
+    def _track_point(self, eventtime):
+        # every encoder_ref_interval mm of E while printing: a point for the scale fit (exact E from the host
+        # like a buffer reference)
+        if (not self.track_on or not self.loaded or self.state != 'running' or self.last_e is None
+                or not self._anchors()):
+            return
+        if self.track_e is not None and self.last_e - self.track_e < self.enc_ref_interval:
+            return
+        e = self._e_at(eventtime)
+        if e is None:
+            return
+        self.track_e = self.last_e
+        self.ref_seq += 1
+        ev = {'id': self.ref_seq, 't': eventtime, 'e': round(e, 2), 'f': None, 'used': False, 'kind': 'enc',
+              'exact': False, 'enc': self._enc_raw()}
+        self._add_event(ev)
     # buffer_min calibration
     def _cal_rate(self):
         # string mm/s the printer may take: its peak over the last calibration_rate_window s (a purge tower
@@ -593,15 +711,32 @@ class P3Job:
         if self.plan_complete:
             return float('inf')
         return self._target_c(self._plan_total()) - self._blade_c()
-    def _cal_blocked(self, running=False):
+    def _force_rate(self):
+        # string mm/s the printer may take while a forced calibration refills (the host goes down to min_factor)
+        return max(self.cal_force_rate, 0.25 * self._cal_rate())
+    def _cal_force_due(self):
+        if self.cal_force_interval <= 0. or self.cal_sensor != 'min' or self.last_e is None:
+            return False
+        last = self.cal_last_e if self.cal_last_e is not None else 0.
+        return self.last_e - last >= self.cal_force_interval
+    def _cal_blocked(self, running=False, forced=False):
         # None if a buffer_min calibration may start now (running: may go on), else the reason. A running one
-        # keeps half the clearance as hysteresis (rate jitter, retractions)
+        # keeps half the clearance as hysteresis (rate jitter, retractions). Forced: the printer is slowed to
+        # _force_rate while the buffer refills, so only that rate counts for the refill
         r = self._cal_rate()
         v = self._refill_v()
+        clear = self.cal_clearance
+        fill = self._buf_max() - self._buf_min()
+        if forced:
+            # only up to calibration_force_level before the next cut: the splice then runs on a low buffer with the
+            # printer slowed or paused (rate_limit / rate_pause), as after any splice
+            r = min(r, self._force_rate())
+            clear = self.cal_force_clearance
+            fill = min(fill, self.cal_force_level)
         if r > self.cal_rate_limit * v:
             return "printer too fast (%.1f mm/s)" % (r,)
         # refill from min to max while the printer goes on: the drive moves full * v / (v - r)
-        need = (self._buf_max() - self._buf_min()) * v / (v - r) + self.cal_clearance * (0.5 if running else 1.)
+        need = fill * v / (v - r) + clear * (0.5 if running else 1.)
         room = self._cal_room()
         if room < need:
             return "splice in %.0f mm (needs %.0f)" % (room, need)
@@ -624,11 +759,16 @@ class P3Job:
         # until the fit has its references: shorter steps
         n = len([x for x in self.events if x['used']])
         return self.cal_interval if n >= self.fit_min_events else self.cal_interval / 3.
-    def _calibrate_min(self):
+    def _calibrate_min(self, forced=False):
+        self.cal_forced = forced
+        if forced:
+            logging.info("p3_job: forced buffer calibration (%.0f mm of E since the last one)",
+                         self.last_e - (self.cal_last_e or 0.))
         try:
             self._drain_to_min()
         finally:
             self.cal_draining = False
+            self.cal_forced = False
     def _drain_to_min(self):
         inp, sp = self.inp, self.sp
         btn = inp.btn_buffer_min
@@ -649,11 +789,14 @@ class P3Job:
             self._check_stop()
             now = self.reactor.monotonic()
             if self._pressed(btn):
-                f, enc = sp.head, self._enc()
+                f, enc, raw = sp.head, self._enc(), self._enc_raw()
                 self.ref = {'level': self._buf_min(), 'head': f, 'enc': enc}
                 self.cal_count += 1
                 self.cal_last_e = self.last_e
-                self._reference(now, f, 'min')
+                if self.cal_forced:
+                    self.cal_force_count += 1
+                    self.force_refill = True        # the printer slow until the buffer is full again
+                self._reference(now, f, 'min', enc=raw)
                 return
             why = None
             if self.end_request or self.paused or self.state != 'running':
@@ -661,7 +804,7 @@ class P3Job:
             elif now - t0 > self.cal_timeout:
                 why = 'buffer_min not reached within %.0f s' % (self.cal_timeout,)
             else:
-                why = self._cal_blocked(running=True)
+                why = self._cal_blocked(running=True, forced=self.cal_forced)
             if why is not None:
                 # refill now (the loop does it), try again after the next interval
                 self.calibrating = False
@@ -677,19 +820,33 @@ class P3Job:
         # use a reference unless it is off the fit (slip, bad E); 3 in a row off the fit that agree with each
         # other mean the relation itself changed (scale drift, a slip that stays): the fit restarts on them,
         # otherwise every later reference would be rejected too and the joints drift with the frozen fit
+        # Encoder track points are only used or not (an encoder slip must not restart the fit: the next buffer_min
+        # reference places them again)
         fit = self.fit
-        if fit is None or abs(ev['f'] - (fit['a'] * ev['e'] + fit['b'])) <= self.outlier:
+        f = self._ev_f(ev)
+        if f is None:
+            return
+        if ev['kind'] == 'enc':
+            ev['f'] = round(f, 2)
+            ev['used'] = fit is None or abs(f - (fit['a'] * ev['e'] + fit['b'])) <= self.outlier
+            if ev['used']:
+                ev.pop('outlier', None)
+                self._fit()
+            else:
+                ev['outlier'] = True
+            return
+        if fit is None or abs(f - (fit['a'] * ev['e'] + fit.get('b_ref', fit['b']))) <= self.outlier:
             ev['used'] = True
             ev.pop('outlier', None)
             self.warnings.pop('outlier', None)
+            self._anchor_d(ev)
             self._fit()
             return
         ev['outlier'] = True
-        self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (
-            ev['f'] - (fit['a'] * ev['e'] + fit['b']),)
+        self.warnings['outlier'] = "buffer reference %.1f mm off the fit" % (f - (fit['a'] * ev['e'] + fit.get('b_ref', fit['b'])),)
         tail = []
         for x in reversed(self.events):
-            if x['e'] is None:
+            if x['e'] is None or x['kind'] == 'enc':
                 continue
             if not x.get('outlier'):
                 break
@@ -710,7 +867,7 @@ class P3Job:
             self.warnings['outlier'] = "%d buffer references in a row off the fit and scattered: slip?" % (n,)
             return
         logging.info("p3_job: %d buffer references in a row %.1f mm off the fit: the fit restarts on them",
-                     n, ev['f'] - (fit['a'] * ev['e'] + fit['b']))
+                     n, ev['f'] - (fit['a'] * ev['e'] + fit.get('b_ref', fit['b'])))
         for x in self.events:
             if x['used'] and x not in tail:
                 x['used'] = False
@@ -730,7 +887,17 @@ class P3Job:
         self._fit()
         self._judge_event(ev)
     def _fit(self):
-        pts = [(x['e'], x['f']) for x in self.events if x['used']][-self.fit_window:]
+        # slope from the buffer references only (exact, drive-counted): the last fit_window, with the encoder
+        # track those of the last fit_ref_span mm of E (at least two), so a drifting scale is followed. The encoder
+        # track only says where the string is now: the offset from its last points past the last reference (the
+        # drift since then). An encoder that slips more or less than when its scale was measured (retractions) so
+        # costs its error times the distance to the next buffer reference, not a tilted line metres ahead
+        pts = [(x['e'], x['f']) for x in self.events if x['used'] and x['kind'] != 'enc' and x['e'] is not None]
+        if self.track_on and pts:
+            near = [p for p in pts if p[0] >= pts[-1][0] - self.fit_ref_span]
+            pts = near if len(near) >= 2 else pts[-2:]
+        else:
+            pts = pts[-self.fit_window:]
         if len(pts) < 2 or pts[-1][0] - pts[0][0] < self.fit_min_span:
             return
         if len(pts) < self.fit_min_events and pts[-1][0] - pts[0][0] < self.fit_two_span:
@@ -744,18 +911,50 @@ class P3Job:
         # least squares with a prior on the slope (start scale, scale_sigma)
         k = (self.ref_sigma / self.scale_sigma) ** 2
         a = (sum((p[0] - me) * (p[1] - mf) for p in pts) + k * self.scale0) / (see + k)
-        b = mf - a * me
+        b_ref = b = mf - a * me
         res = max(abs(p[1] - (a * p[0] + b)) for p in pts)
-        self.fit = {'a': round(a, 5), 'b': round(b, 2), 'n': n, 'residual': round(res, 2)}
+        track = []
+        if self.track_on:
+            for x in self.events:
+                if x['kind'] == 'enc' and x['used'] and x['e'] is not None and x['e'] > pts[-1][0]:
+                    f = self._ev_f(x)
+                    if f is not None:
+                        track.append((x['e'], f))
+            track = track[-self.track_offset_n:]
+            if track:
+                b = sum(f - a * e for e, f in track) / len(track)
+        self.fit = {'a': round(a, 5), 'b': round(b, 2), 'b_ref': round(b_ref, 2), 'n': n, 'residual': round(res, 2),
+                    'track': len(track)}
         if abs(a - 1.) > self.max_scale_dev:
             self.warnings['scale'] = "fitted scale %.4f outside 1 +- %.2f: not used" % (a, self.max_scale_dev)
             return
         self.warnings.pop('scale', None)
         self.scale = a
         if self.loaded:
-            if self.fit_d is None:
-                self.fit_d = b - self.n0
             self.fit_line = (a, b)
+    def _ref_scale(self):
+        # the scale over the job's last fit_window buffer references (the start value of the next job: a long
+        # span; the encoder track's window is local and only follows the drift where the print is)
+        pts = [(x['e'], x['f']) for x in self.events if x['used'] and x['kind'] != 'enc' and x['e'] is not None]
+        pts = pts[-self.fit_window:]
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < self.fit_two_span:
+            return None
+        n = len(pts)
+        me = sum(p[0] for p in pts) / n
+        mf = sum(p[1] for p in pts) / n
+        see = sum((p[0] - me) ** 2 for p in pts)
+        k = (self.ref_sigma / self.scale_sigma) ** 2
+        a = (sum((p[0] - me) * (p[1] - mf) for p in pts) + k * self.scale0) / (see + k)
+        return a if abs(a - 1.) <= self.max_scale_dev else None
+    def _anchor_d(self, ev):
+        # d (string nozzle -> drive head at a buffer reference, constant) from the job's first used buffer
+        # reference: there the nozzle has n0 + scale0 * E (E small: the start scale's error hardly counts). The
+        # intercept of a fit would put the slope's error of the extrapolation to E = 0 into every joint
+        if ev['kind'] == 'enc' or not self.loaded:
+            return
+        if self.fit_d is None or self.fit_d_id == ev['id']:
+            self.fit_d = ev['f'] - (self.n0 + self.scale0 * ev['e'])
+            self.fit_d_id = ev['id']
     # monitor (0.5 s): drain rate, starvation, heartbeat, encoder track
     def _monitor(self, eventtime):
         if self.state in ACTIVE and self.inp is not None and self.inp.encoder is not None:
@@ -789,6 +988,7 @@ class P3Job:
                     self.warnings.pop('plan', None)
             else:
                 self.warnings.pop('plan', None)
+            self._track_point(eventtime)
         return eventtime + 0.5
     # stop
     def _check_stop(self):
@@ -1112,6 +1312,12 @@ class P3Job:
                 if why is None:
                     self._calibrate_min()
                     continue
+                if self._cal_force_due():
+                    fwhy = self._cal_blocked(forced=True)
+                    if fwhy is None:
+                        self._calibrate_min(forced=True)
+                        continue
+                    why = 'forced calibration waits: ' + fwhy
                 self.cal_skipped = why
             # keep the buffer below full, with room for the next splice's push, cut where the plan says
             level = self._level()
@@ -1555,7 +1761,11 @@ class P3Job:
         self.end_request = True
         self.paused = False
         self.state = 'ending'
-        # the fitted scale is the start value of the next job (joints made before loading use it)
+        # the fitted scale is the start value of the next job (joints made before loading use it); with the
+        # encoder track from the buffer references over a long span, not the track's local window
+        rs = self._ref_scale() if self.track_on else None
+        if rs is not None:
+            self.scale = rs
         if self.fit is not None and 'scale' not in self.warnings:
             old_default, old_sigma = self.scale_default, self.scale_sigma_default
             self.scale_default = round(self.scale, 5)
@@ -1567,6 +1777,11 @@ class P3Job:
             self.scale_review.update(new=round(self.scale, 5), n=self.fit['n'])
             cf.set(self.name, 'scale', "%.5f" % (self.scale,))
             cf.set(self.name, 'scale_sigma', "%.4f" % (self.scale_sigma_default,))
+            if self.enc_k_n:
+                # the encoder scale measured on the buffer_min references: the next job's start value
+                self.scale_review.setdefault('old_k', self.enc_k_default)
+                self.enc_k_default = round(self.enc_k, 5)
+                cf.set(self.name, 'encoder_scale', "%.5f" % (self.enc_k,))
             gcmd.respond_info("JOB: scale %.5f from %d buffer references (SAVE_CONFIG to keep)"
                               % (self.scale, self.fit['n']))
     def _autosave_get(self):
@@ -1575,7 +1790,7 @@ class P3Job:
             return {}
         fc, pend = a.fileconfig, a.status_save_pending.get(self.name) or {}
         return {k: (fc.get(self.name, k) if fc.has_section(self.name) and fc.has_option(self.name, k) else None,
-                    k in pend) for k in ('scale', 'scale_sigma')}
+                    k in pend) for k in ('scale', 'scale_sigma', 'encoder_scale')}
     def _review_check(self, gcmd, cmd):
         if self.scale_review is None:
             raise gcmd.error("%s: no fitted scale to save or discard" % (cmd,))
@@ -1615,6 +1830,7 @@ class P3Job:
             a.status_save_pending = pend
             a.save_config_pending = bool(pend)
         self.scale_default, self.scale_sigma_default = r['old'], r['old_sigma']
+        self.enc_k_default = r.get('old_k', self.enc_k_default)
         gcmd.respond_info("JOB: scale %.5f discarded, %.5f stays" % (r['new'], r['old']))
     cmd_JOB_UNLOAD_help = "Retract the string into the current input and park it (after JOB_END; the printer" \
                           " has released the filament): JOB_UNLOAD [FORCE=0]"
@@ -1993,7 +2209,10 @@ class P3Job:
                             'next_in': (None if self.cal_sensor != 'min' or self.last_e is None else round(
                                 max(0., (self.cal_last_e if self.cal_last_e is not None else -1e9)
                                     + self._cal_step() - self.last_e), 1)),
-                            'waiting': self.cal_skipped},
+                            'waiting': self.cal_skipped, 'forced': self.cal_force_count,
+                            'force_in': (None if self.cal_force_interval <= 0. or self.last_e is None else round(
+                                max(0., (self.cal_last_e or 0.) + self.cal_force_interval - self.last_e), 1)),
+                            'encoder_scale': round(self.enc_k, 5), 'encoder_scale_n': self.enc_k_n},
             'enc_track': list(self.enc_track),
             'joint_c': list(self.joint_c)[-50:], 'joints_in_path': len(self._joints_in_path()),
             'splices': self.splices, 'splice_times': list(self.splice_times),
