@@ -114,6 +114,9 @@ class P3Inputs:
         self.stop_request = False
         self.flow_pos = None            # during a flow move: its position now (mm from its start, signed)
         self.lock = ''                  # set by p3_splice while a splice tuning waits
+        # a running print takes the input bar presses (filament exchange, p3_job): job_touch(i) returns True when it
+        # used the press, then it does not stop anything
+        self.job_touch = None
         self.usage = None               # p3_usage (EEPROM counters), optional
         self.inputs = [{'homed': False, 'error': '', 'busy': False}
                        for i in range(self.count)]
@@ -189,10 +192,12 @@ class P3Inputs:
         return eventtime + 0.2
     # Stop request from the screen
     def _touch(self, ev):
-        if not self.busy or ev.get('type') != 'press' or ev['y'] < self.bar_top:
+        if ev.get('type') != 'press' or ev['y'] < self.bar_top:
             return
         i = min(self.active - 1, int(ev['x'] * self.active // self.bar_width))
-        if i == self.busy - 1:
+        if self.job_touch is not None and self.job_touch(i):
+            return
+        if self.busy and i == self.busy - 1:
             self.stop_request = True
     def _check_stop(self, i):
         if self.stop_request:
@@ -505,9 +510,16 @@ class P3Inputs:
         return self.encoder.get_position()
     def _buffer_full(self):
         return self.btn_buffer_max.get_status()['state'] == 'PRESSED'
-    def _home1_edge(self, i, on_hit=None):
+    def search_speed_within(self, room):
+        # search speed whose run-on past home_1 stays within room mm (something waits in the core behind it)
+        v = self.search_speed
+        while v > 1. and self.run_on(v) > room:
+            v *= 0.9
+        return v
+    def _home1_edge(self, i, on_hit=None, search_speed=None):
         # exact home_1 edge (fast from the park position if parked), returns the trigger position; on_hit() is
-        # called when home_1 is first seen (before the back-off and the slow approach)
+        # called when home_1 is first seen (before the back-off and the slow approach). search_speed: for an input
+        # that is not parked (position unknown), the search runs on past home_1
         if self.inputs[i]['homed'] and self.park_length[i] > 0.:
             self._move(i, self.park_length[i] - self.fast_margin, self.fast_speed)
             if self._home_triggered():
@@ -515,7 +527,7 @@ class P3Inputs:
             self._edge(i, self.home_endstop, 'home_1', 3. * self.fast_margin,
                        self.approach_speed, True)
         else:
-            self._feed_to_home(i, self.search_speed)
+            self._feed_to_home(i, search_speed or self.search_speed)
         if on_hit is not None:
             on_hit()
         self._move(i, -self.back_off, self.approach_speed)

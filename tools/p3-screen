@@ -173,6 +173,7 @@ PLOT_WINDOW = 100.                         # mm of printer filament per ratio po
 JOB_STOP = ST_STOP                         # = [p3_job] touch_stop_box: Klipper stops the job on a press here
 JOB_LEFT = (24, 300, 380, 376)             # after the job: Cut off / Cut off anyway
 JOB_RIGHT = (400, 300, W - 24, 376)        # after an abort / error: Reset (path cleared by hand)
+JOB_SKIP = (24, 308, 540, 376)             # filament exchange, eject failed: the rest was taken out by hand
 # loading wizard (job waits for the printer to load): P3 push / back row, printer extruder row (left of STOP)
 LW_P3 = [(mm, (24 + 94 * k, 202, 110 + 94 * k, 266)) for k, mm in enumerate((-50, -10, -2, 2, 10, 50, 100, 200))]
 LW_SIX = [(24, 202, 136, 266), (146, 202, 258, 266), (268, 202, 380, 266),
@@ -2065,7 +2066,8 @@ class Screen:
             d.text((24, H - 40), self.fw_msg[:72], font=self.f_small, fill=(240, 110, 110))
         if st == 'error' and len(self.fw_msg) > 72:      # long errors: the rest on the second line
             d.text((24, 238), self.fw_msg[72:144], font=self.f_small, fill=(240, 110, 110))
-    def draw_bar(self, d, select=None):
+    def draw_bar(self, d, select=None, stop=True):
+        # stop=False: a running print (an input's button exchanges its filament, it does not stop anything)
         ins = self.inputs()
         n = self.n_inputs()
         bw = W // n
@@ -2088,7 +2090,7 @@ class Screen:
             ty = y0 + (BAR - 8 - 52) / 2 - (10 if st == 'busy' else 0)
             d.text(((x0 + x1 - tw) / 2, ty), label, font=self.f_big,
                    fill=(255, 255, 255) if st != 'empty' else (200, 200, 200))
-            if st == 'busy':
+            if st == 'busy' and stop:
                 sw = d.textlength('stop', font=self.f_small)
                 d.text(((x0 + x1 - sw) / 2, y1 - 28), 'stop', font=self.f_small, fill=(255, 255, 255))
     def pc_step(self):
@@ -2758,6 +2760,8 @@ class Screen:
                 self.request('ACTION=load_retry', 'try again')
         elif self.load_wizard() and self.touch_wizard(x, y):
             return
+        elif (self.job().get('swap') or {}).get('stage') == 'eject_failed' and inside(JOB_SKIP, x, y):
+            self.run('JOB_SWAP INPUT=%d ACTION=skip' % (self.job()['swap']['input'],), 'taken out by hand')
         elif st == 'unloading' and self.job().get('step') == 'unclamp' and inside(JOB_LEFT, x, y):
             self.run('JOB_PUSH_OUT', 'push out')
         elif st == 'ended' and inside(JOB_LEFT, x, y):
@@ -2950,8 +2954,11 @@ class Screen:
             self.draw_print(d, j, st)
         # after a stop: why a button was refused, on a line of its own above the buttons (instead of the plot)
         refused = self.message if st in ('ended', 'aborted', 'error') and not self.message.endswith(': done') else ''
+        swap = j.get('swap') if st in ('running', 'paused') else None
         if refused:
             d.text((24, JOB_LEFT[1] - 28), refused[:72], font=self.f_small, fill=(250, 200, 50))
+        elif swap:
+            self.draw_swap(d, swap)
         elif j.get('name') != 'extruder_cal':
             self.job_plot(d, j)
         if st == 'unloading' and j.get('step') == 'unclamp':
@@ -2962,8 +2969,9 @@ class Screen:
             d.rounded_rectangle(JOB_STOP, radius=12, fill=(190, 30, 30))
             tw = d.textlength('STOP', font=self.f_big)
             d.text(((JOB_STOP[0] + JOB_STOP[2] - tw) / 2, JOB_STOP[1] + 10), 'STOP', font=self.f_big, fill=FG)
-            if j.get('step') != 'unclamp':
-                d.text((24, H - BAR - 32), 'STOP or an input button stops the job', font=self.f_small, fill=DIM)
+            if j.get('step') != 'unclamp' and not swap:
+                d.text((24, H - BAR - 32), 'STOP stops the job; an input button exchanges its filament'
+                       if self.swap_bar(j) else 'STOP or an input button stops the job', font=self.f_small, fill=DIM)
         elif st == 'ended':
             self.button(d, JOB_LEFT, 'Cut off')
         elif st in ('aborted', 'error'):
@@ -2971,7 +2979,33 @@ class Screen:
             self.button(d, JOB_RIGHT, 'Reset (path clear)', (90, 90, 100))
         if self.message and st not in JOB_ACTIVE and st not in ('ended', 'aborted', 'error'):
             d.text((24, H - BAR - 32), self.message[:72], font=self.f_small, fill=DIM)
-        self.draw_bar(d)
+        self.draw_bar(d, swap['input'] - 1 if swap else None, stop=not self.swap_bar(j))
+    def swap_bar(self, j):
+        # the input bar exchanges filament (p3_job: a print runs and is loaded, before its last cut)
+        return j.get('state') in ('running', 'paused') and bool(j.get('loaded'))
+    def draw_swap(self, d, sw):
+        # filament exchange: what the P3 does / waits for, in place of the plot
+        x0, y0, x1, y1 = JOB_PLOT
+        d.rounded_rectangle(JOB_PLOT, radius=10, outline=(250, 200, 50), width=3)
+        n = sw.get('input')
+        title = {'runout': 'Input %d ran out', 'manual': 'Exchange input %d',
+                 'missing': 'Input %d needs filament'}.get(sw.get('reason'), 'Input %d') % (n,)
+        d.text((x0 + 16, y0 + 10), title, font=self.f_mid, fill=(250, 200, 50))
+        words, lines, cur = (sw.get('message') or sw.get('stage') or '').split(), [], ''
+        for w in words:
+            if d.textlength(cur + ' ' + w, font=self.f_small) > x1 - x0 - 32 and cur:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = (cur + ' ' + w).strip()
+        if cur:
+            lines.append(cur)
+        for k, line in enumerate(lines[:5]):
+            d.text((x0 + 16, y0 + 46 + 23 * k), line, font=self.f_small, fill=FG)
+        if sw.get('stage') in ('eject_wait', 'eject_failed', 'load_wait'):
+            d.text((x0 + 16, y1 - 30), 'press %d below' % (n,), font=self.f_small, fill=(250, 200, 50))
+        if sw.get('stage') == 'eject_failed':
+            self.button(d, JOB_SKIP, 'Taken out by hand', (90, 90, 100))
     def path_full(self):
         return any((self.status.get('gcode_button ' + k) or {}).get('state') == 'PRESSED' for k in ('home_1', 'home_2'))
     def draw_clear(self, d):
