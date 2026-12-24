@@ -247,6 +247,8 @@ class P3Job:
         self.host_info = {}             # the printer host's nozzle data (JOB_HOST), for the screen
         self.host_seen = None
         self.prep_info = None           # the printer host's pre-processing of a print file (JOB_PREP), for the screen
+        self.match_ask = None           # the printer host asks: automatic exchange with these inputs (JOB_MATCH_ASK)
+        self.spares = []                # inputs (0-based) loaded as stand-ins for an automatic exchange (JOB_START)
         # splice offset for the next print (None: the printer host's own from moonraker.conf), and the running job's
         try:
             cfg_file = self.printer.get_start_args()['config_file']
@@ -269,7 +271,7 @@ class P3Job:
                     'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
                     'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD', 'JOB_LOAD_CONTINUE',
-                    'JOB_SPLICE_OFFSET', 'JOB_SWAP', 'JOB_PREP'):
+                    'JOB_SPLICE_OFFSET', 'JOB_SWAP', 'JOB_PREP', 'JOB_MATCH_ASK'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _offset_load(self):
         if self.offset_file is None:
@@ -1378,6 +1380,26 @@ class P3Job:
                     runout_home.add(i)
                 if self._ended_early('input %d homed' % (i + 1,)):
                     return False
+        for i in self.spares:
+            # stand-ins for an automatic exchange: to their park positions now (not needed: not an error)
+            self._check_stop()
+            if i in runout_home or any(s[0] == i for s in self.segments):
+                continue
+            if not inp._detected(i):
+                logging.info("p3_job: spare input %d has no filament: not loaded", i + 1)
+                continue
+            if inp.inputs[i]['homed']:
+                continue
+            self._set('home', 'spare input %d (automatic exchange)' % (i + 1,))
+            try:
+                gcode.run_script_from_command("INPUT_HOME INPUT=%d" % (i + 1,))
+            except self.printer.command_error as e:
+                if self.end_request:
+                    raise
+                logging.info("p3_job: spare input %d not loaded: %s", i + 1, e)
+                inp.inputs[i]['error'] = ''
+            if self._ended_early('spare input %d homed' % (i + 1,)):
+                return False
         inp.lock = "a print job runs (JOB_ABORT to stop it)"
         self.cur = a
         inp.busy = a + 1
@@ -2411,6 +2433,13 @@ class P3Job:
                                     maxval=1. + self.max_scale_dev)
         self.scale0 = self.scale
         self.job_name = gcmd.get('NAME', '')
+        # SPARES=5,6: stand-ins for an automatic exchange (the printer host's swap_match): homed while preparing
+        sp_ = [x for x in gcmd.get('SPARES', '').split(',') if x.strip()]
+        try:
+            self.spares = sorted(set(int(x) - 1 for x in sp_ if 1 <= int(x) <= self.inp.active))
+        except ValueError:
+            raise gcmd.error("JOB_START: SPARES=<input>,<input>...")
+        self.match_ask = None
         self.load_out_job = gcmd.get_float('LOAD_OUT', self.load_out, minval=0., maxval=3000.)
         # END_OUT=0: no last cut (the job runs past its plan, e.g. a calibration; JOB_CUTOFF after it)
         self.end_out_job = gcmd.get_float('END_OUT', self.end_out, minval=0., maxval=1000.)
@@ -2503,7 +2532,7 @@ class P3Job:
     REQUESTS = {'extrude': ('LENGTH',), 'grab_test': ('LENGTH',), 'color_seen': (), 'load_retry': (), 'heat': ('TEMP',),
                 'cool': (), 'calibrate': ('A', 'B', 'LOAD_OUT', 'MATERIAL'),
                 'extruder_cal': ('A', 'LOAD_OUT', 'MATERIAL'), 'cal_save': (), 'cal_discard': (),
-                'to_color': ('HOTEND', 'TEMP')}
+                'to_color': ('HOTEND', 'TEMP'), 'match_ok': (), 'match_abort': ()}
     cmd_JOB_REQUEST_help = "Screen wizard -> printer host: JOB_REQUEST ACTION=extrude|grab_test LENGTH=<mm> | color_seen |" \
                            " load_retry | heat TEMP=<C> | cool | calibrate A= B= LOAD_OUT= MATERIAL= |" \
                            " extruder_cal A= LOAD_OUT= MATERIAL= | cal_save | cal_discard |" \
@@ -2571,6 +2600,21 @@ class P3Job:
                           'heat': gcmd.get_float('HEAT', 0.), 'ask': gcmd.get_int('ASK', 0),
                           'offset': gcmd.get_float('OFFSET', None)}     # its splice_offset (moonraker.conf)
         self.host_seen = self.reactor.monotonic()
+    cmd_JOB_MATCH_ASK_help = "The printer host asks (screen): automatic filament exchange with these inputs:" \
+                             " JOB_MATCH_ASK MATCH=<input>-<rrggbb>-<material>-<in>.<in>,... [EMPTY=<in>.<in>] |" \
+                             " CLEAR=1 (answer: JOB_REQUEST ACTION=match_ok|match_abort)"
+    def cmd_JOB_MATCH_ASK(self, gcmd):
+        if gcmd.get_int('CLEAR', 0):
+            self.match_ask = None
+            return
+        rows = []
+        for part in [x for x in gcmd.get('MATCH').split(',') if x]:
+            f = part.split('-')
+            if len(f) != 4:
+                raise gcmd.error("JOB_MATCH_ASK: MATCH=<input>-<rrggbb>-<material>-<in>.<in>,...")
+            rows.append({'input': int(f[0]), 'colour': '#' + f[1], 'material': f[2],
+                         'with': [int(k) for k in f[3].split('.') if k]})
+        self.match_ask = {'rows': rows, 'empty': [int(k) for k in gcmd.get('EMPTY', '').split('.') if k]}
     cmd_JOB_PREP_help = "The printer host's pre-processing of a print file (check + splice plan), for the screen:" \
                         " JOB_PREP PERCENT=<0..100> [FILE=<name>]"
     def cmd_JOB_PREP(self, gcmd):
@@ -3116,6 +3160,7 @@ class P3Job:
             'rate_limit': None if limit is None else round(limit, 2),
             'rate_pause': self.inp.encoder is not None and self._rate_pause(eventtime),
             'present': [k + 1 for k in range(self.inp.active) if self.inp._detected(k)],
+            'match_ask': self.match_ask, 'spares': [k + 1 for k in self.spares],
             'active': self.inp.active,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',

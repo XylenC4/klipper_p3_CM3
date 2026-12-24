@@ -988,6 +988,13 @@ class Screen:
         if self.job_mode():
             self.touch_job(kind, x, y)
             return
+        if self.match_ask() and kind == 'tap':
+            if inside(JOB_LEFT, x, y):
+                self.request('ACTION=match_ok', 'automatic exchange acknowledged')
+                return
+            if inside(JOB_RIGHT, x, y):
+                self.request('ACTION=match_abort', 'print start aborted')
+                return
         if self.scale_ask() and kind == 'tap':
             if inside(JOB_LEFT, x, y):
                 self.run('JOB_SCALE_SAVE', 'saving the scale', timeout=60)
@@ -2243,6 +2250,30 @@ class Screen:
             d.text((24, H - BAR - 32), (self.running or self.message)[:72], font=self.f_small, fill=DIM)
     def job_mode(self):
         return self.job().get('state') not in (None, 'idle')
+    def match_ask(self):
+        # the printer host asks at a print start: automatic filament exchange (swap_match) with these inputs
+        j = self.job()
+        return j.get('state') in (None, 'idle') and bool(j.get('match_ask'))
+    def draw_match_ask(self, d):
+        m = self.job()['match_ask']
+        d.text((24, 88), 'Automatic filament exchange is on', font=self.f_mid, fill=(250, 200, 50))
+        d.text((24, 128), 'If an input runs out, the print goes on with:', font=self.f_small, fill=FG)
+        y = 158
+        for r in m.get('rows', [])[:3]:
+            d.rectangle((24, y + 4, 44, y + 24), fill=r.get('colour') or '#808080', outline=(200, 200, 200))
+            d.text((54, y), 'input %d (%s %s) -> input %s' % (r['input'], r.get('colour', ''), r.get('material', ''),
+                   ', '.join(str(k) for k in r.get('with', []))), font=self.f_small, fill=FG)
+            y += 30
+        if m.get('empty'):
+            d.text((24, y), 'same filament, no filament at the switch: input %s' % (
+                ', '.join(str(k) for k in m['empty']),), font=self.f_small, fill=DIM)
+            y += 30
+        d.text((24, max(y, 250)), 'Acknowledge: these inputs are loaded now. Abort: print cancelled.',
+               font=self.f_small, fill=DIM)
+        self.button(d, JOB_LEFT, 'Acknowledge', (40, 140, 70))
+        self.button(d, JOB_RIGHT, 'Abort', (170, 50, 40))
+        if self.running or self.message:
+            d.text((24, H - BAR - 32), (self.running or self.message)[:72], font=self.f_small, fill=DIM)
     # extruder calibration: one filament, no splice: P3 encoder -> extruder gears (tube) and gears -> nozzle
     # (hotend). Prepare page here, then a job: its steps, the loading wizard and the result on the job page
     def start_ecal(self):
@@ -3037,6 +3068,12 @@ class Screen:
     def draw_main(self, d):
         if self.job_mode():
             return self.draw_job(d)
+        if self.match_ask():
+            d.text((24, 12), 'Print start', font=self.f_big, fill=FG)
+            self.button(d, MENU_BTN, 'Menu')
+            self.draw_match_ask(d)
+            self.draw_bar(d)
+            return
         if self.scale_ask():
             d.text((24, 12), 'Print job', font=self.f_big, fill=FG)
             self.button(d, MENU_BTN, 'Menu')
