@@ -224,6 +224,10 @@ class P3Job:
         self.switch_free_at = None              # (input, time) of the feeding input's last free switch reading
         self.swap_eject_max = config.getfloat('swap_eject_max', 800., above=0.)
         self.swap_eject_clear = config.getfloat('swap_eject_clear', 10., minval=0.)
+        # while printing (the printer prints on slowly meanwhile): the rest is driven out right after the cut, the new
+        # filament loads once its switch has seen it swap_auto_delay s (a press does it at once); 0: presses only
+        self.swap_auto = config.getboolean('swap_auto', True)
+        self.swap_auto_delay = config.getfloat('swap_auto_delay', 2., minval=0.)
         self.swap_clearance = config.getfloat('swap_clearance', 8., minval=0.)
         box = config.getintlist('touch_stop_box', (570, 308, 776, 376), count=4)
         self.stop_box = tuple(box)
@@ -1865,8 +1869,9 @@ class P3Job:
         self.swap['stage'] = stage
         self.swap['message'] = msg
         self._set('swap', msg)
-    def _swap_wait(self, stage, msg, actions):
-        # the user: the input's button (press) or JOB_SWAP ACTION=; returns the action, None when the job ends
+    def _swap_wait(self, stage, msg, actions, auto=None):
+        # the user: the input's button (press) or JOB_SWAP ACTION=; returns the action, None when the job ends.
+        # auto(): True = actions[0] without a press
         sw = self.swap
         sw['action'] = None
         self._swap_set(stage, msg)
@@ -1875,6 +1880,8 @@ class P3Job:
             self._check_stop()
             if self.end_request:
                 return None
+            if auto is not None and sw['action'] is None and auto():
+                return actions[0]
             a = sw['action']
             if a is not None:
                 sw['action'] = None
@@ -1954,9 +1961,10 @@ class P3Job:
                 pass                            # (an input without filament: nothing to eject)
             elif sw['reason'] == 'runout' or sw['tries']:
                 while True:
+                    auto = (lambda: True) if self._swap_auto_on() and not sw['tries'] else None
                     a = self._swap_wait('eject_wait' if not sw['tries'] else 'eject_failed', (
                         '%s: press %d to drive the rest back out of the input' % (what, i + 1)) if not sw['tries']
-                        else sw['message'], ('eject', 'skip'))
+                        else sw['message'], ('eject', 'skip'), auto)
                     if a is None:
                         return self._swap_end()
                     if a == 'use':
@@ -2045,10 +2053,12 @@ class P3Job:
     def _swap_new(self, i, wait):
         # the new filament at input i: waits for its button (wait), loads it, splices it on after a cut
         inp, sp, sw = self.inp, self.sp, self.swap
-        msg = 'insert the new filament into input %d (it turns orange), then press %d' % (i + 1, i + 1)
+        auto = self._swap_auto_on()
+        msg = ('insert the new filament into input %d: it loads by itself (or press %d)' if auto else
+               'insert the new filament into input %d (it turns orange), then press %d') % (i + 1, i + 1)
         while True:
             if wait:
-                a = self._swap_wait('load_wait', msg, ('load',))
+                a = self._swap_wait('load_wait', msg, ('load',), self._swap_seen_for(i) if auto else None)
                 if a is None:
                     return self._swap_end()
                 if a == 'use':
@@ -2079,6 +2089,22 @@ class P3Job:
         elif self.cur is not None:
             self._select_busy(self.cur)     # (the input that feeds: the next feed drives it again)
         self._swap_done(i)
+    def _swap_auto_on(self):
+        # automatic eject / load: while printing (the printer prints on at a low speed meanwhile)
+        return self.swap_auto and self.loaded and self.state in ('running', 'paused')
+    def _swap_seen_for(self, i):
+        # auto(): input i's switch has seen filament for swap_auto_delay s without a break (it was free first: the
+        # old rest is out; an error message of a failed load waits for a press)
+        st = {'since': None, 'free': not self.inp._detected(i)}
+        def auto():
+            if not self.inp._detected(i):
+                st['since'], st['free'] = None, True
+                return False
+            now = self.reactor.monotonic()
+            if st['since'] is None:
+                st['since'] = now
+            return st['free'] and now - st['since'] >= self.swap_auto_delay
+        return auto
     def _select_busy(self, i):
         # the cam to input i: while the job holds the path the cam only moves with an input busy (p3_cam._job_check)
         inp = self.inp
