@@ -25,9 +25,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/p3board/Kconfig           |  47 ++++++
  src/p3board/p3_board.c        | 301 ++++++++++++++++++++++++++++++++++
  src/p3board/p3_heater_guard.c | 136 +++++++++++++++
- src/p3board/p3_touch.c        | 218 ++++++++++++++++++++++++
+ src/p3board/p3_touch.c        | 270 ++++++++++++++++++++++++++++++
  src/quadrature.c              | 127 ++++++++++++++
- 8 files changed, 849 insertions(+)
+ 8 files changed, 901 insertions(+)
  create mode 100644 .config.p3
  create mode 100644 src/p3board/Kconfig
  create mode 100644 src/p3board/p3_board.c
@@ -601,10 +601,10 @@ index 000000000..4211947ea
 +// commanded until the host restarts the MCU, which runs the init above again.
 diff --git a/src/p3board/p3_touch.c b/src/p3board/p3_touch.c
 new file mode 100644
-index 000000000..088319029
+index 000000000..7ac3d55a2
 --- /dev/null
 +++ b/src/p3board/p3_touch.c
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,270 @@
 +// 4-wire resistive touch panel on PA0, PA1, PA2, PA3, read Adafruit-style:
 +//   plate A = pin_a1 / pin_a2, plate B = pin_b1 / pin_b2
 +//   read A: a1 high, a2 low, b2 floating, ADC on b1     (position along plate A, the 800 px axis)
@@ -618,6 +618,10 @@ index 000000000..088319029
 +// Values are scaled to 16 bit (12-bit ADC << 4 | >> 8), so the thresholds
 +// apply unchanged. The MCU only measures; thresholds, scaling and gestures are done on the host.
 +// Reports "resistive_touch_state" while the panel may be touched and once after it is released.
++// Every idle_every samples (0: never) "resistive_touch_idle" in any case: the last raw values, the sample count,
++// ADC1 SR / CR2, port A MODER / PUPDR of the four pins and the ADC waits that timed out (the host sees the
++// sampling run and what the ADC reads while touch seems dead). resistive_touch_start resets ADC1 and sets the
++// pins up again (TOUCH_RESTART: touch back without an MCU reset when the ADC got stuck).
 +//
 +// Copyright (C) 2026  P3 port contributors
 +//
@@ -630,6 +634,7 @@ index 000000000..088319029
 +#include "command.h" // DECL_COMMAND
 +#include "generic/armcm_timer.h" // udelay
 +#include "sched.h" // struct timer
++#include "board/internal.h" // ADC1, GPIOA, RCC (stm32)
 +
 +#define SETTLE_US 20            // wait after switching the plates
 +#define DISCHARGE_US 5          // both plates low before each read
@@ -640,12 +645,19 @@ index 000000000..088319029
 +    uint32_t rest_ticks;
 +    uint32_t pin_a1, pin_a2, pin_b1, pin_b2;
 +    uint16_t min_a, min_b;
++    uint16_t idle_every, idle_count;
++    uint16_t last_a, last_b, last_z;
++    uint32_t samples;
 +    uint8_t flags;
 +};
++
++static uint32_t adc_timeouts;           // ADC waits that gave up (a stuck ADC would hang the MCU otherwise)
 +
 +enum { RT_ACTIVE = 1 << 0, RT_REPORTED = 1 << 1 };
 +
 +static struct task_wake touch_wake;
++
++static void touch_pins_setup(struct resistive_touch *rt);
 +
 +static uint_fast8_t
 +touch_event(struct timer *t)
@@ -668,6 +680,15 @@ index 000000000..088319029
 +    rt->min_b = args[6];
 +    rt->timer.func = touch_event;
 +    // check the pins once (shuts down on an invalid ADC pin)
++    touch_pins_setup(rt);
++}
++DECL_COMMAND(command_config_resistive_touch,
++             "config_resistive_touch oid=%c a1_pin=%u a2_pin=%u b1_pin=%u b2_pin=%u"
++             " min_a=%hu min_b=%hu");
++
++static void
++touch_pins_setup(struct resistive_touch *rt)
++{
 +    gpio_adc_setup(rt->pin_a1);
 +    gpio_adc_setup(rt->pin_b1);
 +    gpio_adc_setup(rt->pin_b2);
@@ -676,29 +697,49 @@ index 000000000..088319029
 +    gpio_in_setup(rt->pin_b1, -1);
 +    gpio_in_setup(rt->pin_b2, -1);
 +}
-+DECL_COMMAND(command_config_resistive_touch,
-+             "config_resistive_touch oid=%c a1_pin=%u a2_pin=%u b1_pin=%u b2_pin=%u"
-+             " min_a=%hu min_b=%hu");
++
++// ADC1 back to its reset state, clock off: the next gpio_adc_setup enables and calibrates it again (the touch
++// panel is the only ADC user on the P3 board)
++static void
++adc_reset(void)
++{
++    irqstatus_t flag = irq_save();
++    RCC->APB2RSTR |= RCC_APB2RSTR_ADCRST;
++    RCC->APB2RSTR &= ~RCC_APB2RSTR_ADCRST;
++    RCC->APB2ENR &= ~RCC_APB2ENR_ADC1EN;
++    irq_restore(flag);
++}
 +
 +void
 +command_resistive_touch_start(uint32_t *args)
 +{
 +    struct resistive_touch *rt = oid_lookup(args[0], command_config_resistive_touch);
 +    sched_del_timer(&rt->timer);
++    adc_reset();
++    touch_pins_setup(rt);
 +    rt->timer.waketime = args[1];
 +    rt->rest_ticks = args[2];
++    rt->idle_every = args[3];
++    rt->idle_count = 0;
 +    rt->flags = RT_ACTIVE;
 +    sched_add_timer(&rt->timer);
 +}
 +DECL_COMMAND(command_resistive_touch_start,
-+             "resistive_touch_start oid=%c clock=%u rest_ticks=%u");
++             "resistive_touch_start oid=%c clock=%u rest_ticks=%u idle_every=%hu");
 +
 +static uint16_t
 +adc_read16(uint32_t pin)
 +{
 +    struct gpio_adc g = gpio_adc_setup(pin);
-+    while (gpio_adc_sample(g))
-+        ;
++    uint32_t start = timer_read_time();
++    while (gpio_adc_sample(g)) {
++        if (timer_read_time() - start > timer_from_us(500)) {
++            // (a conversion takes a few us)
++            adc_timeouts++;
++            gpio_adc_cancel_sample(g);
++            return 0;
++        }
++    }
 +    uint16_t v = gpio_adc_read(g);          // 12 bit
 +    return (v << 4) | (v >> 8);             // 12 -> 16 bit
 +}
@@ -788,6 +829,17 @@ index 000000000..088319029
 +        }
 +    }
 +    touch_release_pins(rt);
++    rt->last_a = pa;
++    rt->last_b = pb;
++    rt->last_z = z;
++    rt->samples++;
++    if (rt->idle_every && ++rt->idle_count >= rt->idle_every) {
++        rt->idle_count = 0;
++        uint32_t pmask = 0xff;              // PA0-PA3: two bits each
++        sendf("resistive_touch_idle oid=%c a=%hu b=%hu z=%hu n=%u sr=%u cr2=%u moder=%u pupdr=%u err=%u"
++              , oid, pa, pb, (uint16_t)z, rt->samples, ADC1->SR, ADC1->CR2
++              , GPIOA->MODER & pmask, GPIOA->PUPDR & pmask, adc_timeouts);
++    }
 +    uint8_t candidate = z < NO_TOUCH;
 +    if (candidate || rt->flags & RT_REPORTED) {
 +        sendf("resistive_touch_state oid=%c a=%hu b=%hu z=%hu", oid, pa, pb, (uint16_t)z);
@@ -957,5 +1009,4 @@ index 000000000..01aac1808
 +}
 +DECL_TASK(quadrature_task);
 -- 
-2.53.0
 

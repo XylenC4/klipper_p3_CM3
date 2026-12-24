@@ -42,7 +42,7 @@ G-code, loading, sync while printing), is in its own repository,
 | `klippy/extras/p3_splice.py` | splice tuning wizard (`SPLICE_TUNE`, `_AGAIN`, `_FINISH`, `_FEED`, `_CUT`, `_ABORT`) |
 | `klippy/extras/p3_cutter.py` | cutter: homing, cut through the 90° home window, test commands (continuous motor runs) |
 | `klippy/extras/p3_cam.py` | selector cam homing and drive selection |
-| `klippy/extras/p3_touch.py` | resistive touch panel events (read by the MCU) |
+| `klippy/extras/p3_touch.py` | resistive touch panel events (read by the MCU); the MCU reports its raw values and ADC state every `idle_report` s, the host restarts the sampling (ADC reset, pins set up again) when that stops or the ADC looks wrong; `TOUCH_RESTART` by hand, `TOUCH_STATUS` |
 | `klippy/extras/p3_usage.py` | usage counters in the board's I2C EEPROM (total splices / filament length, since the last splice-core tube change; lengths in cm), machine type (4 or 8 inputs), batch, serial; `USAGE_STATUS`, screen Menu → Usage (no reset) |
 | `klippy/extras/filament_encoder.py` | quadrature filament encoder (AS5601), resolution set over I2C |
 | `config/printer.cfg` | example configuration (pins, speeds, heater soft limits, path geometry) |
