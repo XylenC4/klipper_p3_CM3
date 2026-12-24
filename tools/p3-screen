@@ -3067,11 +3067,32 @@ class Screen:
          'pcal': self.draw_path_cal, 'manual': self.draw_manual, 'wifi': self.draw_wifi,
          'kbd': self.draw_kbd, 'splice': self.draw_splice, 'cutter': self.draw_cutter, 'usage': self.draw_usage, 'offset': self.draw_offset, 'fw': self.draw_fw,
          'restore': self.draw_restore, 'calwiz': self.draw_calwiz, 'ecal': self.draw_ecal}[self.page](d)
+        if self.page == 'main':
+            self.draw_prep(d)
         for x, y, until in self.live_marks():
             d.ellipse((x - MARK_R, y - MARK_R, x + MARK_R, y + MARK_R), outline=(0, 0, 0), width=7)
             d.ellipse((x - MARK_R + 2, y - MARK_R + 2, x + MARK_R - 2, y + MARK_R - 2), outline=(255, 220, 40), width=3)
             d.ellipse((x - 3, y - 3, x + 3, y + 3), fill=(255, 220, 40))
         return im
+    def prep(self):
+        # the printer host pre-processes a print file (JOB_PREP): shown while it runs and 3 s after 100 %
+        p = self.job().get('prep')
+        if not p or p.get('age') is None or p['age'] > 60. or (p.get('percent', 0) >= 100 and p['age'] > 3.):
+            return None
+        return p
+    def draw_prep(self, d):
+        p = self.prep()
+        if p is None:
+            return
+        x0, y0, x1, y1 = 24, 150, W - 24, 290
+        d.rectangle((x0, y0, x1, y1), fill=(20, 30, 50), outline=(120, 170, 255), width=3)
+        pct = max(0, min(100, int(p.get('percent') or 0)))
+        d.text((x0 + 20, y0 + 14), 'Preparing the print: %d %%' % (pct,), font=self.f_mid, fill=FG)
+        d.text((x0 + 20, y0 + 56), (p.get('file') or '')[:56], font=self.f_small, fill=DIM)
+        bx0, by0, bx1, by1 = x0 + 20, y0 + 92, x1 - 20, y0 + 122
+        d.rectangle((bx0, by0, bx1, by1), outline=DIM, width=2)
+        if pct:
+            d.rectangle((bx0 + 3, by0 + 3, bx0 + 3 + (bx1 - bx0 - 6) * pct // 100, by1 - 3), fill=(80, 200, 120))
     def show(self, im):
         if self.fb is None:
             return

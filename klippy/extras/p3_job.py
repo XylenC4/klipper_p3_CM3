@@ -221,6 +221,7 @@ class P3Job:
         self.req_session = '%08x' % (random.getrandbits(32),)
         self.host_info = {}             # the printer host's nozzle data (JOB_HOST), for the screen
         self.host_seen = None
+        self.prep_info = None           # the printer host's pre-processing of a print file (JOB_PREP), for the screen
         # splice offset for the next print (None: the printer host's own from moonraker.conf), and the running job's
         try:
             cfg_file = self.printer.get_start_args()['config_file']
@@ -243,7 +244,7 @@ class P3Job:
                     'JOB_REQUEST_DONE', 'JOB_HOST', 'JOB_CAL', 'JOB_CUTOFF', 'JOB_SHIFT', 'JOB_PAUSE', 'JOB_RESUME',
                     'JOB_END', 'JOB_UNLOAD', 'JOB_ABORT', 'JOB_RESET', 'JOB_SPLICE_SETTINGS', 'JOB_STATUS',
                     'JOB_PUSH_OUT', 'JOB_CLEAR_PATH', 'JOB_SCALE_SAVE', 'JOB_SCALE_DISCARD', 'JOB_LOAD_CONTINUE',
-                    'JOB_SPLICE_OFFSET', 'JOB_SWAP'):
+                    'JOB_SPLICE_OFFSET', 'JOB_SWAP', 'JOB_PREP'):
             gcode.register_command(cmd, getattr(self, 'cmd_' + cmd), desc=getattr(self, 'cmd_%s_help' % cmd))
     def _offset_load(self):
         if self.offset_file is None:
@@ -2195,6 +2196,12 @@ class P3Job:
                           'heat': gcmd.get_float('HEAT', 0.), 'ask': gcmd.get_int('ASK', 0),
                           'offset': gcmd.get_float('OFFSET', None)}     # its splice_offset (moonraker.conf)
         self.host_seen = self.reactor.monotonic()
+    cmd_JOB_PREP_help = "The printer host's pre-processing of a print file (check + splice plan), for the screen:" \
+                        " JOB_PREP PERCENT=<0..100> [FILE=<name>]"
+    def cmd_JOB_PREP(self, gcmd):
+        self.prep_info = {'percent': gcmd.get_int('PERCENT', minval=0, maxval=100),
+                          'file': gcmd.get('FILE', (self.prep_info or {}).get('file') or ''),
+                          't': self.reactor.monotonic()}
     cmd_JOB_SHIFT_help = "The printer extruded E mm outside the plan (macros): the joints not cut yet move by it:" \
                          " JOB_SHIFT E=<mm>"
     def cmd_JOB_SHIFT(self, gcmd):
@@ -2690,6 +2697,9 @@ class P3Job:
             'push_pending': round(self.push_extra, 1), 'gripped': self.gripped, 'load_out': self.load_out_job,
             'requests': self.requests, 'request_msg': self.req_msg, 'request_session': self.req_session,
             'host': dict(self.host_info, age=None if self.host_seen is None else round(eventtime - self.host_seen, 1)),
+            'prep': None if self.prep_info is None else {'percent': self.prep_info['percent'],
+                                                         'file': self.prep_info['file'],
+                                                         'age': round(eventtime - self.prep_info['t'], 1)},
             'calibration': {'sensor': self.cal_sensor, 'active': self.calibrating, 'count': self.cal_count,
                             'next_in': (None if self.cal_sensor != 'min' or self.last_e is None else round(
                                 max(0., (self.cal_last_e if self.cal_last_e is not None else -1e9)
