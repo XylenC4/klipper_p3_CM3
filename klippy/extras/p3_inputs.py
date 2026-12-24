@@ -55,8 +55,9 @@ class P3Inputs:
         self.unload_extra = config.getfloat('unload_extra', 20., minval=0.)
         self.chunk = config.getfloat('chunk', 15., above=1.)
         # the search to home_1 (position unknown) runs as homing moves of this length: the MCU stops the drive at
-        # the trigger (a stop request is seen between them)
-        self.search_chunk = config.getfloat('search_chunk', 60., above=1.)
+        # the trigger. Default 0 = one move over max_feed (smooth; a stop request is seen at its end); shorter
+        # moves see a stop sooner but the drive stops and starts again between them
+        self.search_chunk = config.getfloat('search_chunk', 0., minval=0.)
         # continuous moves: cruise queued flow_lead s ahead in pieces of flow_piece s (a stop takes
         # effect after what is queued, then the drive decelerates)
         self.flow_lead = config.getfloat('flow_lead', 0.8, minval=0.75, maxval=3.)
@@ -430,7 +431,8 @@ class P3Inputs:
         if self._home_triggered():
             self._fail(i, "home_1 is already triggered (filament in the path)")
         try:
-            trig = self._edge(i, self.home_endstop, 'home_1', self.max_feed, speed, True, chunk=self.search_chunk)
+            trig = self._edge(i, self.home_endstop, 'home_1', self.max_feed, speed, True,
+                              chunk=self.search_chunk or self.max_feed)
         except _Stopped:
             raise
         except self.printer.command_error as e:
