@@ -2074,9 +2074,9 @@ class P3Job:
         ms.do_enable(True)
         ms.do_set_position(0.)
         inp.inputs[i]['homed'] = False
-        # position unknown: a search to home_1 runs on past it (what is queued + the deceleration), and the string's
-        # tail waits at splice_at in the core: searched so slowly that the run-on stays swap_clearance mm short of it
-        v = inp.search_speed_within(self.sp.splice_at - self.swap_clearance)
+        # position unknown: searched to home_1 (homing moves: the drive stops at the trigger, the string's tail
+        # waiting at splice_at in the core is not reached)
+        v = inp.search_speed
         try:
             inp._check_start(i)
             inp._feed_to_home(i, v)

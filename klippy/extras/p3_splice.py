@@ -223,10 +223,9 @@ class P3Splice:
         # preheat: the heater goes on as soon as B's tip first reaches home_1, while its edge is found
         on = []
         try:
-            # (b not parked, e.g. new filament after an exchange while printing: its search runs on past home_1,
-            # the piece's tail waits at splice_at)
-            trig = inp._home1_edge(b, on_hit=lambda: on.append(self._heat_on(heat)),
-                                   search_speed=inp.search_speed_within(self.splice_at - 8.))
+            # (b not parked, e.g. new filament after an exchange while printing: searched to home_1, stopped by the
+            # MCU at the trigger, the piece's tail waiting at splice_at is not reached)
+            trig = inp._home1_edge(b, on_hit=lambda: on.append(self._heat_on(heat)))
         except BaseException:
             if on:
                 self._heat_off(heat, on[0])

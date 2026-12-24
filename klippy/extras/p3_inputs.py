@@ -54,6 +54,9 @@ class P3Inputs:
         self.max_unload = config.getfloat('max_unload', 800., above=0.)
         self.unload_extra = config.getfloat('unload_extra', 20., minval=0.)
         self.chunk = config.getfloat('chunk', 15., above=1.)
+        # the search to home_1 (position unknown) runs as homing moves of this length: the MCU stops the drive at
+        # the trigger (a stop request is seen between them)
+        self.search_chunk = config.getfloat('search_chunk', 60., above=1.)
         # continuous moves: cruise queued flow_lead s ahead in pieces of flow_piece s (a stop takes
         # effect after what is queued, then the drive decelerates)
         self.flow_lead = config.getfloat('flow_lead', 0.8, minval=0.75, maxval=3.)
@@ -212,12 +215,12 @@ class P3Inputs:
                                    speed, True, triggered, True)
         ms.sync_print_time()
         return trig[0]
-    def _edge(self, i, endstop, name, dist, speed, triggered):
+    def _edge(self, i, endstop, name, dist, speed, triggered, chunk=None):
         sign = 1. if dist > 0 else -1.
         remaining = abs(dist)
         while remaining > 1e-6:
             self._check_stop(i)
-            d = min(self.chunk, remaining)
+            d = min(chunk or self.chunk, remaining)
             try:
                 return self._edge_once(endstop, name, sign * d, speed, triggered)
             except self.printer.command_error as e:
@@ -421,12 +424,23 @@ class P3Inputs:
         if self._home_triggered():
             self._fail(i, "home_1 already triggered (filament in the path)")
     def _feed_to_home(self, i, speed):
-        # continuous feed until home_1 triggers, then back to where it triggered (the move runs on for
-        # what was queued); the exact edge follows (back-off + slow approach)
-        moved, at = self._flow(i, [(self.mstepper, 1.)], self.max_feed, speed, cond=self._home_triggered)
-        if at is None:
+        # feed until home_1 triggers, as homing moves: the MCU stops the drive right at the trigger (a continuous
+        # feed stopped on the host ran on flow_lead x speed, ~25 mm at 30 mm/s, past home_1 into the splice core),
+        # then back onto the trigger point; the exact edge follows (back-off + slow approach)
+        if self._home_triggered():
+            self._fail(i, "home_1 is already triggered (filament in the path)")
+        try:
+            trig = self._edge(i, self.home_endstop, 'home_1', self.max_feed, speed, True, chunk=self.search_chunk)
+        except _Stopped:
+            raise
+        except self.printer.command_error as e:
+            if 'No trigger' not in str(e):
+                raise
             self._fail(i, "home_1 not reached within %.0f mm" % (self.max_feed,))
-        self._move(i, at - moved, speed)
+        over = self.mstepper.commanded_pos - trig
+        if over > 0.5:
+            logging.info("p3_inputs: input %d: home_1 search stopped %.2f mm past the trigger", i + 1, over)
+        self._move(i, trig - self.mstepper.commanded_pos, self.approach_speed)
     def _do_measure(self, i):
         # the filament was put to its park position by hand: that is the origin. Feed at
         # measure_factor x search_speed to home_1, home (back off, approach slowly), retract to the origin;
@@ -510,12 +524,6 @@ class P3Inputs:
         return self.encoder.get_position()
     def _buffer_full(self):
         return self.btn_buffer_max.get_status()['state'] == 'PRESSED'
-    def search_speed_within(self, room):
-        # search speed whose run-on past home_1 stays within room mm (something waits in the core behind it)
-        v = self.search_speed
-        while v > 1. and self.run_on(v) > room:
-            v *= 0.9
-        return v
     def _home1_edge(self, i, on_hit=None, search_speed=None):
         # exact home_1 edge (fast from the park position if parked), returns the trigger position; on_hit() is
         # called when home_1 is first seen (before the back-off and the slow approach). search_speed: for an input
