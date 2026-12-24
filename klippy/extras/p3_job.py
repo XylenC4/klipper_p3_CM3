@@ -3115,6 +3115,8 @@ class P3Job:
             'cut_hold': self.cut_hold, 'cal_run': self.cal_run, 'unclamped': self.unclamped,
             'rate_limit': None if limit is None else round(limit, 2),
             'rate_pause': self.inp.encoder is not None and self._rate_pause(eventtime),
+            'present': [k + 1 for k in range(self.inp.active) if self.inp._detected(k)],
+            'active': self.inp.active,
             'usable_level': None if usable is None else round(usable, 1), 'starved': self.starved, 'splicing': self.splice_started is not None,
             'splice_step': self.sp.status.get('step', '') if self.splice_started is not None else '',
             'scale': round(self.scale, 5), 'n0': round(self.n0, 1), 'fit': self.fit,
