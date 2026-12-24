@@ -2936,6 +2936,8 @@ class Screen:
             self.draw_bar(d)
             return
         auto = j.get('state') == 'loading' and not j.get('loaded') and not self.lw_is_cal(j)
+        if j.get('swap') and not j.get('loaded'):
+            auto = False                # (an exchange in the preparation: the job page with its box below)
         if self.heat_ask() or self.load_wizard() or auto:
             if self.heat_ask():
                 self.draw_heat_ask(d, j)
@@ -2954,7 +2956,8 @@ class Screen:
             self.draw_print(d, j, st)
         # after a stop: why a button was refused, on a line of its own above the buttons (instead of the plot)
         refused = self.message if st in ('ended', 'aborted', 'error') and not self.message.endswith(': done') else ''
-        swap = j.get('swap') if st in ('running', 'paused') else None
+        # (also an exchange in the preparation: a spool ran out before the printer loaded)
+        swap = j.get('swap') if st in ('running', 'paused', 'preparing', 'loading') else None
         if refused:
             d.text((24, JOB_LEFT[1] - 28), refused[:72], font=self.f_small, fill=(250, 200, 50))
         elif swap:
@@ -2981,8 +2984,10 @@ class Screen:
             d.text((24, H - BAR - 32), self.message[:72], font=self.f_small, fill=DIM)
         self.draw_bar(d, swap['input'] - 1 if swap else None, stop=not self.swap_bar(j))
     def swap_bar(self, j):
-        # the input bar exchanges filament (p3_job: a print runs and is loaded, before its last cut)
-        return j.get('state') in ('running', 'paused') and bool(j.get('loaded'))
+        # the input bar exchanges filament (p3_job: a print runs and is loaded, before its last cut; in the
+        # preparation it answers an exchange that runs)
+        return ((j.get('state') in ('running', 'paused') and bool(j.get('loaded')))
+                or (j.get('state') in ('preparing', 'loading') and bool(j.get('swap'))))
     def draw_swap(self, d, sw):
         # filament exchange: what the P3 does / waits for, in place of the plot
         x0, y0, x1, y1 = JOB_PLOT
