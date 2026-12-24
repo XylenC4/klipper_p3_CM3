@@ -1914,6 +1914,7 @@ class P3Job:
             old = sw.get('old', i)
             heat, comp, cool, key = self._splice_values(old, i)
             self._swap_set('splice', 'input %d: splicing the new filament on (%s)' % (i + 1, key))
+            inp.busy = i + 1                    # (the cam moves for the job only with an input busy: p3_cam)
             self.splice_started = self.reactor.monotonic()
             self.splice_head0 = sp.head
             try:
@@ -1928,8 +1929,18 @@ class P3Job:
                 self.usage.add_splice()
                 self.usage.end_of_procedure()
         elif self.cur is not None:
-            inp._select(self.cur)           # (the input that feeds: the next feed drives it again)
+            self._select_busy(self.cur)     # (the input that feeds: the next feed drives it again)
         self._swap_done(i)
+    def _select_busy(self, i):
+        # the cam to input i: while the job holds the path the cam only moves with an input busy (p3_cam._job_check)
+        inp = self.inp
+        if inp.busy:
+            return inp._select(i)
+        inp.busy = i + 1
+        try:
+            inp._select(i)
+        finally:
+            inp.busy = 0
     def _swap_done(self, i):
         sw = self.swap
         for k in (i, sw.get('old')):
@@ -1955,7 +1966,7 @@ class P3Job:
         logging.info("p3_job: exchange %d: input %d replaces input %d (%d pieces)", sw['n'], j + 1, i + 1, n)
         if not sw['cut']:
             if self.cur is not None:
-                self.inp._select(self.cur)
+                self._select_busy(self.cur)
             return self._swap_done(j)
         return self._swap_new(j, False)
     def _subst_input(self, i, j):
