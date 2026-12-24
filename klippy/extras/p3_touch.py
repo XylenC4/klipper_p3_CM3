@@ -10,6 +10,7 @@
 # touch_min_a, touch_min_b: raw readings below them are no touch (checked in the MCU). Separate from the
 # calibration (min_a ... max_b, scaling only): an untouched panel reads a ~4500-5250, b ~5450-6300 (measured
 # 2026-12-20), a calibration may well end below that.
+# TOUCH_RESTART: re-sends resistive_touch_start (diagnosis when touch stops while the MCU runs on).
 # ignore_zones: rectangles x0, y0, x1, y1 in pixels, one per line: a position inside counts as not touched.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
@@ -69,6 +70,9 @@ class P3Touch:
                                desc=self.cmd_TOUCH_STATUS_help)
         gcode.register_command('TOUCH_DEBUG', self.cmd_TOUCH_DEBUG,
                                desc=self.cmd_TOUCH_DEBUG_help)
+        gcode.register_command('TOUCH_RESTART', self.cmd_TOUCH_RESTART,
+                               desc=self.cmd_TOUCH_RESTART_help)
+        self.start_cmd = None
     def _build_config(self):
         self.oid = self.mcu.create_oid()
         self.mcu.add_config_cmd(
@@ -81,6 +85,8 @@ class P3Touch:
         self.mcu.add_config_cmd(
             "resistive_touch_start oid=%d clock=%d rest_ticks=%d" % (
                 self.oid, clock, rest_ticks), is_init=True)
+        self.start_cmd = self.mcu.lookup_command(
+            "resistive_touch_start oid=%c clock=%u rest_ticks=%u")
         self.mcu.register_serial_response(
             self._handle_state,
             "resistive_touch_state oid=%c a=%hu b=%hu z=%hu", self.oid)
@@ -115,6 +121,8 @@ class P3Touch:
               'b': int(round(self.raw_sum[1] / float(n))),
               'time': round(eventtime, 3)}
         self.events.append(ev)
+        if kind in ('press', 'long'):
+            logging.info("p3_touch: %s at %d,%d (raw a=%d b=%d)", kind, x, y, ev['a'], ev['b'])
         del self.events[:-self.max_events]
         if self.debug:
             self.printer.lookup_object('gcode').respond_info(
@@ -172,6 +180,21 @@ class P3Touch:
                            " ENABLE=1|0"
     def cmd_TOUCH_DEBUG(self, gcmd):
         self.debug = bool(gcmd.get_int('ENABLE', 1, minval=0, maxval=1))
+
+    cmd_TOUCH_RESTART_help = "Restart the MCU's touch sampling (timer and state) without an MCU reset"
+    def cmd_TOUCH_RESTART(self, gcmd):
+        # diagnosis: touch dead but the MCU fine. If touches come back after this, the MCU's sampling timer or
+        # state was lost; if not, the ADC / pins are stuck (only an MCU reset helps)
+        if self.start_cmd is None:
+            raise gcmd.error("p3_touch: not configured")
+        pt = self.mcu.estimated_print_time(self.reactor.monotonic()) + 0.1
+        clock = self.mcu.print_time_to_clock(pt)
+        rest_ticks = self.mcu.seconds_to_clock(1. / self.rate)
+        self.start_cmd.send([self.oid, clock, rest_ticks])
+        logging.info("p3_touch: TOUCH_RESTART (last report %.1f s ago, raw %s, %d events)",
+                     self.reactor.monotonic() - self.last_report, self.raw, self.seq)
+        gcmd.respond_info("touch sampling restarted (last report %.0f s ago)"
+                          % (self.reactor.monotonic() - self.last_report,))
 
 def load_config(config):
     return P3Touch(config)
