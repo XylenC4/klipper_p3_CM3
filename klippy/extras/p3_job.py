@@ -85,6 +85,9 @@
 #   to the load position the string goes back first (as far as the last joint allows), then the buffer is filled
 #   again. Once the tip waits at the load position (the printer may be taking it in) it never goes back: the
 #   exchange waits until the extruder holds the filament and makes room through the loading moves.
+#   Ran out right at the start (on the way to home_1, or the string not yet in the outgoing drive): no cut, the
+#   whole string goes back out of the input, the new filament (or another input chosen) is loaded to home_1 and
+#   the preparation starts over. A feed of the preparation stopped by a runout is no encoder / buffer failure.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, random, math, re, os, json
@@ -723,6 +726,9 @@ class P3Job:
             return moved, (None if hit else at)
         finally:
             self.feed_run = None
+    def _feed_stopped(self):
+        # a feed of the preparation ended early because the spool ran out (switch free) or an exchange began
+        return (self.swap is not None and not self.swap.get('wait_grip')) or self._runout_pending()
     def _push_checked(self, dist, speed):
         # the tip towards the extruder: the encoder at the P3's outlet has to count what the drives push. If the
         # path is blocked (old filament in the tube or the extruder), the string piles up in the buffer instead:
@@ -1337,12 +1343,22 @@ class P3Job:
         gcode.run_script_from_command("CAM_HOME")
         if self._ended_early('the cam homed'):
             return False
+        runout_home = set()
         for i in sorted(set(s[0] for s in self.segments)):
             self._check_stop()
             if not inp._detected(i):
                 self._fail("input %d has no filament" % (i + 1,))
             if not inp.inputs[i]['homed']:
-                gcode.run_script_from_command("INPUT_HOME INPUT=%d" % (i + 1,))
+                try:
+                    gcode.run_script_from_command("INPUT_HOME INPUT=%d" % (i + 1,))
+                except self.printer.command_error:
+                    if self.end_request or inp._detected(i) or not self.runout_on:
+                        raise
+                    # its spool ran out on the way to home_1: the first input is exchanged below, another one
+                    # when its splice needs it (missing)
+                    logging.info("p3_job: input %d ran out while homing", i + 1)
+                    inp.inputs[i]['error'] = ''
+                    runout_home.add(i)
                 if self._ended_early('input %d homed' % (i + 1,)):
                     return False
         inp.lock = "a print job runs (JOB_ABORT to stop it)"
@@ -1354,7 +1370,24 @@ class P3Job:
         ms = inp.mstepper
         ms.do_enable(True)
         ms.do_set_position(0.)
-        trig = inp._home1_edge(a)
+        try:
+            if a in runout_home:
+                raise self.printer.command_error("ran out while homing")
+            trig = inp._home1_edge(a)
+        except self.printer.command_error:
+            if self.end_request or inp._detected(a) or not self.runout_on:
+                raise
+            # the first spool ran out before the tip reached home_1: its rest goes back out, the new filament is
+            # loaded as at the start (the exchange, run by the job loop)
+            inp.inputs[a]['error'] = ''
+            inp.busy = 0
+            sp.head, sp.joints = 0., []
+            self.state = 'preparing'
+            self._swap_request(a, 'runout')
+            self.swap.update(cut=False, whole=True)
+            if self.usage is not None:
+                self.usage.session_begin()
+            return None
         if self.end_request:
             # ended while the first input was fed to home_1: back to its park position, the path stays empty
             self._set('park', 'job ended before loading: parking input %d' % (a + 1,))
@@ -1524,6 +1557,8 @@ class P3Job:
                     if at is not None or self._enc() >= 0.5:
                         inp._settle()
                         self.tip_at_encoder = round(sp.head - self._enc(), 1)
+                    elif self._feed_stopped():
+                        continue                    # (a runout / exchange stopped the feed: not the encoder)
                     elif R is None or moved < R - 0.5:
                         self._fail("encoder did not turn within %.0f mm" % (self.max_to_encoder,))
                 elif what == 'fill':
@@ -1532,6 +1567,8 @@ class P3Job:
                     moved, at = self._feed(dist, self.feed_speed, ph[2])
                     if at is not None:
                         self._max_event(head0, at, ph[3], moved)
+                    elif self._feed_stopped():
+                        continue                    # (a runout / exchange stopped the feed: not the buffer)
                     elif R is None or moved < R - 0.5:
                         self._fail("buffer_max not reached within %.0f mm" % (self.max_fill,))
                 elif self.state == 'loading' and ph[1] < 0.:
@@ -1804,6 +1841,11 @@ class P3Job:
             self.calibrating = False
         if not self.loaded:
             self.swap['prep'] = True
+            if cut and self.joints_made == 0 and self.sp.head < self.sp.outgoing_gear - 1.:
+                # ran out right at the start: the string has not reached the outgoing drive (a cut piece there
+                # could not be moved on): all of it is this spool's, it goes back out whole and the new filament is
+                # loaded as at the job start
+                self.swap.update(cut=False, whole=True)
         logging.info("p3_job: filament exchange %d: input %d (%s)%s%s", self.swap_n, i + 1, reason,
                      ', cut' if cut else '', ' (preparation)' if not self.loaded else '')
     def _swap_set(self, stage, msg):
@@ -1848,6 +1890,8 @@ class P3Job:
         what = {'runout': 'input %d ran out' % (i + 1,), 'manual': 'input %d: exchange' % (i + 1,),
                 'missing': 'input %d has no filament (the next splice needs it)' % (i + 1,)}[sw['reason']]
         try:
+            if sw.get('whole'):
+                return self._swap_whole(i, what)
             if sw['cut'] and sw['c'] is None:
                 # the string: never closer than min_segment to the last joint (it would stop in the outgoing gear's
                 # nip while the new filament is spliced)
@@ -1920,6 +1964,71 @@ class P3Job:
         except BaseException:
             self.swap_feeding = False
             raise
+    def _swap_whole(self, i, what):
+        # (preparation, the string short of the outgoing drive) out whole, then a new first load: input i again or
+        # the one the user chose (it takes input i's pieces)
+        inp, sp, sw = self.inp, self.sp, self.swap
+        use = None
+        while True:
+            a = self._swap_wait('eject_wait' if not sw['tries'] else 'eject_failed', (
+                '%s before the print: press %d to drive it all back out of the input' % (what, i + 1))
+                if not sw['tries'] else sw['message'], ('eject', 'skip'))
+            if a is None:
+                return self._swap_end()
+            if a == 'use':
+                use = sw['use']                 # (input i's filament is in the path: out first all the same)
+            if a == 'skip' or self._swap_eject(i, what):
+                break
+        sp.head, sp.joints = 0., []
+        k = i                                   # (cur stays: the input bar answers the exchange meanwhile)
+        if use is not None:
+            sw['old'], sw['input'] = i, use
+            self._subst_input(i, use)
+            k = use
+        msg = 'insert the new filament into input %d (it turns orange), then press %d' % (k + 1, k + 1)
+        wait = use is None
+        while True:
+            if wait:
+                a = self._swap_wait('load_wait', msg, ('load',))
+                if a is None:
+                    return self._swap_end()
+                if a == 'use':
+                    j = sw['use']
+                    sw['old'], sw['input'] = sw.get('old', i), j
+                    self._subst_input(k, j)
+                    k = j
+            wait = True
+            self._swap_set('load', 'input %d: loading the filament to home_1' % (k + 1,))
+            inp.busy = k + 1
+            try:
+                inp._check_start(k)
+                inp._select(k)
+                ms = inp.mstepper
+                ms.do_enable(True)
+                ms.do_set_position(0.)
+                inp.inputs[k]['homed'] = False
+                trig = inp._home1_edge(k)
+            except self.printer.command_error as e:
+                inp.inputs[k]['error'] = ''
+                msg = 'loading failed (%s): pull it back a little, press %d to try again' % (e, k + 1)
+                continue
+            finally:
+                inp.busy = 0
+            break
+        inp._set_zero(trig)
+        sp.head, sp.joints = 0., []
+        self.cur = k
+        sp.cur = k
+        inp.encoder.offset_steps = inp.encoder.steps
+        # the preparation starts over from the tip at home_1
+        self.enc_zeroed = False
+        self.tip_at_encoder = None
+        self.ref = None
+        self.fill_start = None
+        self.push_extra = 0.
+        self.state = 'preparing'
+        logging.info("p3_job: exchange %d: the string went out whole, input %d loaded to home_1 again", sw['n'], k + 1)
+        return self._swap_done(k)
     def _swap_new(self, i, wait):
         # the new filament at input i: waits for its button (wait), loads it, splices it on after a cut
         inp, sp, sw = self.inp, self.sp, self.swap
