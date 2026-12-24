@@ -258,6 +258,7 @@ PC_APPLY = (40, 300, W // 2 - 20, H - BAR - 16)
 PC_DISCARD = (W // 2 + 20, 300, W - 40, H - BAR - 16)
 CLR_CUT = (24, 262, 380, 336)                 # main page, filament in the path: home with cut / without cut
 CLR_NOCUT = (400, 262, W - 24, 336)
+CLR_SURE = (24, 262, W - 24, 336)              # ... the input ran out: confirm the forced retract
 PC_FEED = (W - 260, 20, W - 30, 80)
 PC_FEED_MM = 50
 # both drives forward together (the cam still selects the input of the waiting calibration)
@@ -410,6 +411,7 @@ class Screen:
         self.ct_message = ''
         self.so_message = ''                # splice offset page
         self.clear_pick = None              # filament in the path: 1 = home with cut, 0 = without, then the input
+        self.clear_confirm = None           # ... an input without filament (ran out): asks before a forced retract
         self.st = {'heat': 0, 'compression': 3, 'cooling': 0, 'length': 200, 'out': 150}   # until Klipper's defaults are known
         self.st_done_seen = False           # the 'done' page was left with New: show the settings again
         self.st_step = 'inputs'             # wizard steps before the start: inputs / prepare / values
@@ -1002,6 +1004,12 @@ class Screen:
         if kind == 'tap' and inside(MENU_BTN, x, y):
             self.page = 'menu'
             return
+        if kind == 'tap' and self.path_full() and not self.busy_input() and self.clear_confirm is not None:
+            i, self.clear_confirm = self.clear_confirm, None
+            if inside(CLR_SURE, x, y):
+                self.run('JOB_CLEAR_PATH INPUT=%d CUT=0 FORCE=1' % (i + 1,),
+                         'input %d: retracting (ran out, forced)' % (i + 1,))
+            return                          # (any other tap: cancelled)
         if kind == 'tap' and self.path_full() and not self.busy_input():
             for r, v in ((CLR_CUT, 1), (CLR_NOCUT, 0)):
                 if inside(r, x, y):
@@ -1009,7 +1017,10 @@ class Screen:
                     return
             if self.clear_pick is not None and y >= H - BAR:
                 i = self.bar_index(x)
-                if i < self.n_inputs():
+                ins = self.inputs()
+                if i < self.n_inputs() and i < len(ins) and not ins[i].get('detected', True):
+                    self.clear_pick, self.clear_confirm = None, i       # ran out: no homing possible, ask first
+                elif i < self.n_inputs():
                     cut, self.clear_pick = self.clear_pick, None
                     self.run('JOB_CLEAR_PATH INPUT=%d CUT=%d' % (i + 1, cut),
                              'input %d: home %s cut' % (i + 1, 'with' if cut else 'without'))
@@ -3018,6 +3029,9 @@ class Screen:
     def draw_clear(self, d):
         # filament in the path without a job (e.g. after a restart): home its input with or without a cut
         d.text((24, 222), 'Filament in the path (home_1 / home_2)', font=self.f_mid, fill=(250, 200, 50))
+        if self.clear_confirm is not None:
+            self.button(d, CLR_SURE, 'Really sure? Can cause collision', (170, 50, 40))
+            return
         for r, label, v in ((CLR_CUT, 'Home with cut', 1), (CLR_NOCUT, 'Home without cut', 0)):
             self.button(d, r, label, (60, 140, 60) if self.clear_pick == v else ACC)
     def draw_main(self, d):
@@ -3056,9 +3070,12 @@ class Screen:
         clear = self.path_full() and not self.busy_input()
         if clear:
             self.draw_clear(d)
-        elif self.clear_pick is not None:
-            self.clear_pick = None
-        if clear and self.clear_pick is not None:
+        elif self.clear_pick is not None or self.clear_confirm is not None:
+            self.clear_pick = self.clear_confirm = None
+        if clear and self.clear_confirm is not None:
+            d.text((24, H - BAR - 32), 'input %d has no filament at its switch: retract anyway? (tap elsewhere: no)'
+                   % (self.clear_confirm + 1,), font=self.f_small, fill=(240, 110, 110))
+        elif clear and self.clear_pick is not None:
             d.text((24, H - BAR - 32), 'now tap the input whose filament is in the path (tap the button again: back)',
                    font=self.f_small, fill=(250, 200, 50))
         else:

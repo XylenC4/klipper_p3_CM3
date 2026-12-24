@@ -2771,7 +2771,9 @@ class P3Job:
     cmd_JOB_CLEAR_PATH_help = "Filament in the path without a job (e.g. after a restart): JOB_CLEAR_PATH" \
                               " INPUT=<n> CUT=1: cut it at the blade, park the input, then (tube unclamped," \
                               " JOB_PUSH_OUT) push the cut piece out; CUT=0: pull the input's filament back and" \
-                              " park it"
+                              " park it. An input without filament at its switch (ran out): FORCE=1 pulls back" \
+                              " until home_1 is free and drives the rest out of the input (no cut, no park; the" \
+                              " rest may be past its gear or loose in the path: can collide)"
     def cmd_JOB_CLEAR_PATH(self, gcmd):
         if self.task_running or self.state not in ('idle', 'aborted', 'error'):
             raise gcmd.error("JOB_CLEAR_PATH: job %s%s" % (self.state, ' (busy)' if self.task_running else ''))
@@ -2779,6 +2781,15 @@ class P3Job:
         cut = gcmd.get_int('CUT', 1, minval=0, maxval=1)
         if not (self._pressed(self.inp.btn_home) or self._pressed(self.inp.btn_home2)):
             raise gcmd.error("JOB_CLEAR_PATH: home_1 and home_2 are free: nothing in the path")
+        if not self.inp._detected(i):
+            if not gcmd.get_int('FORCE', 0, minval=0, maxval=1):
+                raise gcmd.error("JOB_CLEAR_PATH: input %d has no filament at its switch (ran out?): FORCE=1 pulls"
+                                 " back anyway and drives the rest out of the input (can collide)" % (i + 1,))
+            self.error = ''
+            self.inp.lock = "the path is being cleared"
+            self._start_task(lambda: self._clear_path_empty(i))
+            gcmd.respond_info("JOB: clearing the path (input %d ran out: pulling back, forced)" % (i + 1,))
+            return
         self.error = ''
         self.inp.lock = "the path is being cleared"
         self._start_task(lambda: self._clear_path(i, cut))
@@ -2818,6 +2829,46 @@ class P3Job:
         inp._park(i, inp._home1_edge(i))
         self._motors(False)
         self._finish_idle('input %d parked: the path is clear' % (i + 1,))
+    def _clear_path_empty(self, i):
+        # (forced) input i's switch is free: its spool ran out, the rest is in the path. Both drives back until
+        # home_1 is free, then the rest out of the input as in an exchange; if the ingoing gear does not hold it any
+        # more nothing comes back: the user takes it out
+        inp, sp = self.inp, self.sp
+        self.state = 'unloading'
+        self.cur = sp.cur = i
+        self.end_trig = None
+        inp.busy = i + 1
+        self._motors(True)
+        cam = self.printer.lookup_object('p3_cam')
+        if not cam.get_status(0)['homed']:
+            self._set('cam', 'homing the cam (not the cutter: filament in the path)')
+            self.printer.lookup_object('gcode').run_script_from_command('CAM_HOME CUTTER=0')
+        inp._select(i)
+        self._set('back', 'pulling input %d back until home_1 is free (ran out, forced)' % (i + 1,))
+        moved, at = inp._move2(i, -self.clear_max, inp.feed_speed, cond=lambda: not inp._home_triggered())
+        inp._settle()
+        if at is None:
+            self._motors(False)
+            self._fail("home_1 still sees filament after pulling input %d back %.0f mm: no drive holds the rest,"
+                       " take it out by hand" % (i + 1, abs(moved)))
+        self._set('back', 'driving the rest back out of input %d' % (i + 1,))
+        moved, at = inp._flow(i, [(inp.mstepper, 1.)], -self.swap_eject_max, inp.unload_speed,
+                              cond=lambda: inp._detected(i))
+        inp._settle()
+        came = at is not None or inp._detected(i)
+        if came:
+            inp._move(i, -self.swap_eject_clear, inp.unload_speed)
+            inp._settle()
+            inp._do_unload(i)
+            inp._settle()
+        inp.inputs[i]['homed'] = False
+        inp.inputs[i]['error'] = ''
+        self._motors(False)
+        msg = ('input %d: the rest is out of the input' % (i + 1,) if came and not inp._detected(i) else
+               'input %d: home_1 free, the rest did not come back to its switch: take it out by hand' % (i + 1,))
+        if self._pressed(inp.btn_home2):
+            msg += '; home_2 still sees filament'
+        self._finish_idle(msg)
     def _last_cut(self):
         # end_out past the plan end: cut, the piece leaves the P3 while the printer uses it
         inp, sp = self.inp, self.sp
