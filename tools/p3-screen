@@ -27,8 +27,8 @@
 # (the buffer fills and the filament end comes out at the outlet to grab it; then "Feed 50 mm" as often as
 # needed and "Cut + retract" when the length is reached: path cleared), "Abort" leaves it in the path. STOP (and any press in
 # the bar) stops a running stage in Klipper (touch event), heater off at once.
-# "Menu" -> "Manual move": ingoing / outgoing drive toggles (both on = synchronous), -50 .. +50 mm at 2 / 5 /
-# 10 mm/s, motors off; tapping an input in the bar turns the cam to it (CAM_HOME first if needed); live encoder
+# "Menu" -> "Manual move": ingoing / outgoing drive toggles (both on = synchronous), -50 .. +50 mm at 20 (default) / 40 / 60 /
+# 2 / 5 / 10 mm/s, motors off; tapping an input in the bar turns the cam to it (CAM_HOME first if needed); live encoder
 # and home_1 / home_2 / buffer min / max; locked while an input procedure runs or a calibration waits;
 # leaving the page switches the motors off.
 # "Menu" -> "Splice offset": the joint later (+) / earlier (-) than the tool change, -2 / -1 / -0.1 / +0.1 / +1 / +2 mm
@@ -161,7 +161,7 @@ PC_CONFIRM = (24, 290, W - 290, 360)
 MM_BACK = (W - 220, 16, W - 24, 74)
 MM_DRIVES = [('ingoing', 'Ingoing', (24, 92, 214, 150)), ('outgoing', 'Outgoing', (230, 92, 420, 150))]
 MM_SPEED = (436, 92, 600, 150)
-MM_SPEEDS = (2, 5, 10)
+MM_SPEEDS = (20, 40, 60, 2, 5, 10)        # tap cycles in this order; the first is the default
 MM_STEPS = (-50, -10, -1, 1, 10, 50)
 MM_STEP_Y = (168, 236)
 MM_OFF = (24, 254, 240, 312)
@@ -437,7 +437,7 @@ class Screen:
         self.st_pick = 'A'
         self.st_message = ''
         self.mm_drives = {'ingoing': True, 'outgoing': False}   # manual move: selected drives
-        self.mm_speed = 5
+        self.mm_speed = MM_SPEEDS[0]
         self.mm_message = ''
         self.wf_nets = []                   # WiFi: scan result
         self.wf_saved = set()               # SSIDs with a saved NetworkManager profile
