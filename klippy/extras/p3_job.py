@@ -59,7 +59,8 @@
 #   JOB_RESET                                                 path cleared by hand: unlock
 #   JOB_SPLICE_SETTINGS FROM=<material> TO=<material> [HEAT] [COMPRESSION] [COOLING]
 #   JOB_STATUS
-#   JOB_SWAP INPUT=<n> [ACTION=start|eject|skip|load]                filament exchange while printing (below)
+#   JOB_SWAP INPUT=<n> [ACTION=start|eject|skip|load|use]            filament exchange while printing (below)
+#   JOB_PREP PERCENT=<0..100> [FILE=<name>]                         the host's file pre-processing (screen)
 #
 # Filament exchange while printing (status swap; the printer host pauses the print while it runs):
 #   runout: the presence switch (rod_n) of the input that feeds goes free for runout_delay s; manual: a press on an
@@ -72,6 +73,13 @@
 #   input's button (ACTION=load) loads it (homing), it is spliced onto the string (same material) and the print
 #   goes on. An input that does not feed is only ejected (no cut); its new filament is homed at its next splice
 #   (the path is in use). STOP stops the job as before; during a print the input buttons do not stop it.
+#   Another filament instead: while the exchange waits (eject / load), another input's button (or JOB_SWAP
+#   INPUT=<other> ACTION=use) gives that input every piece of the exchanged one from now on (subst, also in
+#   JOB_ADD_SEGMENTS sent later); after a cut it is homed and spliced on, else nothing moves. Neighbouring pieces of
+#   the same input merge. The rest of the old filament stays in its input.
+#   Inputs the plan still needs that do not feed (parked) are watched too: switch free for runout_delay s, or free at
+#   any moment of a splice (the cut input's park pulls a rest that ended at the switch-over back over its switch) =
+#   runout, exchanged (no cut) right after the splice.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, random, math, re, os, json
@@ -81,6 +89,9 @@ ACTIVE = ('preparing', 'loading', 'running', 'paused', 'ending')
 LOCKED = ACTIVE + ('ended', 'aborted', 'error', 'unloading')
 
 OFFSET_MAX = 50.                # mm: largest splice offset JOB_SPLICE_OFFSET takes
+
+# exchange stages that wait for the user: another input's button chooses it in place of the exchanged one
+SWAP_CHOOSE = ('eject_wait', 'eject_failed', 'load_wait')
 
 class P3Job:
     def __init__(self, config):
@@ -389,6 +400,10 @@ class P3Job:
         self.swap_c = []                # string coordinate of the joints the exchanges made
         self.swap_feeding = False       # the exchange's own feed (not stopped by it)
         self.runout_since = None        # the feeding input's presence switch free since
+        self.runout_idle = {}           # inputs needed later in the plan (not feeding): switch free since
+        self.seen_detected = set()      # inputs whose presence switch saw filament during this job
+        self.runout_latched = set()     # inputs whose switch went free during a splice (the park covers it again)
+        self.subst = {}                 # input -> the input that takes its pieces from now on (exchange: "use")
     # stop request from the screen while the job moves something; during a print the input bar exchanges filament
     def _touch(self, ev):
         if self.state not in ACTIVE + ('unloading',) or ev.get('type') != 'press':
@@ -410,6 +425,10 @@ class P3Job:
             self._swap_request(i, 'manual')
         elif self.swap['input'] == i:
             self.swap['action'] = 'press'
+        elif self.swap['stage'] in SWAP_CHOOSE:
+            # another input while the exchange waits: its filament takes the exchanged input's pieces from now on
+            self.swap['use'] = i
+            self.swap['action'] = 'use'
         return True
     # geometry
     def _geo(self, name, default):
@@ -1182,12 +1201,52 @@ class P3Job:
         if (not self.runout_on or self.swap is not None or self.cur is None or self.splice_started is not None
                 or not self._swap_touchable() or self.inp._detected(self.cur)):
             self.runout_since = None
-            return
-        if self.runout_since is None:
+        elif self.runout_since is None:
             self.runout_since = eventtime
         elif eventtime - self.runout_since >= self.runout_delay:
             self.runout_since = None
             self._swap_request(self.cur, 'runout')
+            return
+        self._runout_check_later(eventtime)
+    def _runout_check_later(self, eventtime):
+        # inputs the plan still needs, not feeding (parked, e.g. cut at a splice switch-over): their switch free for
+        # runout_delay s = ran out (only one that had filament in this job: an input still to be loaded is no
+        # runout, the exchange before its splice asks for it). During a splice a free switch counts at once and is
+        # kept: the cut input's park pulls the rest of a spool that ended at the switch-over back over its switch.
+        # The exchange (no cut) is requested once the splice is over
+        if not self.runout_on or not self.loaded or self.state not in ('running', 'paused'):
+            self.runout_idle = {}
+            self.runout_latched = set()
+            return
+        for k in range(self.inp.active):
+            if self.inp._detected(k):
+                self.seen_detected.add(k)
+        later = set(s[0] for s in self.segments[self.joints_made + 1:])
+        if self.splice_started is None:
+            later.discard(self.cur)
+        for k in list(self.runout_idle):
+            if k not in later or self.inp._detected(k):
+                del self.runout_idle[k]
+        for k in sorted(later):
+            if k in self.seen_detected and not self.inp._detected(k):
+                self.runout_idle.setdefault(k, eventtime)
+                if self.splice_started is not None and (self.swap is None or self.swap['input'] != k):
+                    if k not in self.runout_latched:
+                        logging.info("p3_job: input %d: presence switch free during the splice", k + 1)
+                    self.runout_latched.add(k)
+        if self.swap is not None or self.splice_started is not None or not self._swap_touchable():
+            return
+        for k in sorted(self.runout_latched):
+            self.runout_latched.discard(k)
+            if k in later and k != self.cur:
+                self.runout_idle.pop(k, None)
+                self._swap_request(k, 'runout')
+                return
+        for k, t in sorted(self.runout_idle.items()):
+            if eventtime - t >= self.runout_delay and k != self.cur:
+                del self.runout_idle[k]
+                self._swap_request(k, 'runout')
+                return
     # stop
     def _check_stop(self):
         if self.inp.stop_request:
@@ -1716,6 +1775,8 @@ class P3Job:
         return [c for c in self.joint_c if c > cn]
     # filament exchange while printing (see the top of the file)
     def _swap_request(self, i, reason):
+        self.runout_latched.discard(i)
+        self.runout_idle.pop(i, None)
         self.swap_n += 1
         cut = i == self.cur
         self.swap = {'n': self.swap_n, 'input': i, 'reason': reason, 'cut': cut, 'stage': 'start', 'action': None,
@@ -1743,6 +1804,12 @@ class P3Job:
                 sw['action'] = None
                 if a == 'press':
                     return actions[0]
+                if a == 'use':
+                    j = sw.get('use')
+                    if j is not None and j != sw['input'] and self.inp._detected(j):
+                        return a
+                    self._swap_set(stage, '%s (input %d has no filament: insert it first)' % (msg, (j or 0) + 1))
+                    continue
                 if a in actions:
                     return a
             self.reactor.pause(self.reactor.monotonic() + 0.1)
@@ -1809,6 +1876,8 @@ class P3Job:
                         else sw['message'], ('eject', 'skip'))
                     if a is None:
                         return self._swap_end()
+                    if a == 'use':
+                        return self._swap_use(sw['use'])
                     if a == 'skip' or self._swap_eject(i, what):
                         break
             else:
@@ -1817,44 +1886,101 @@ class P3Job:
                         a = self._swap_wait('eject_failed', sw['message'], ('eject', 'skip'))
                         if a is None:
                             return self._swap_end()
+                        if a == 'use':
+                            return self._swap_use(sw['use'])
                         if a == 'skip' or self._swap_eject(i, what):
                             break
-            # the new filament
-            msg = 'insert the new filament into input %d (it turns orange), then press %d' % (i + 1, i + 1)
-            while True:
-                a = self._swap_wait('load_wait', msg, ('load',))
-                if a is None:
-                    return self._swap_end()
-                err = self._swap_load(i)
-                if err is None:
-                    break
-                msg = '%s; press %d to try again' % (err, i + 1)
-            if sw['cut']:
-                heat, comp, cool, key = self._splice_values(i, i)
-                self._swap_set('splice', 'input %d: splicing the new filament on (%s)' % (i + 1, key))
-                self.splice_started = self.reactor.monotonic()
-                self.splice_head0 = sp.head
-                try:
-                    sp._splice(i, heat, comp, cool)
-                finally:
-                    self.splice_started = None
-                self.cur = i
-                self.joint_c.append(sw['c'])
-                self.swap_c.append(sw['c'])
-                self.splices += 1
-                if self.usage is not None:
-                    self.usage.add_splice()
-                    self.usage.end_of_procedure()
-            elif self.cur is not None:
-                inp._select(self.cur)           # (the input that feeds: the next feed drives it again)
-            self.swap_done = sw['n']
-            logging.info("p3_job: exchange %d: input %d done", sw['n'], i + 1)
-            self._set('swap', 'input %d: new filament %s, the print goes on' % (
-                i + 1, 'spliced on' if sw['cut'] else 'in'))
-            self.swap = None
+            self._swap_new(i, True)
         except BaseException:
             self.swap_feeding = False
             raise
+    def _swap_new(self, i, wait):
+        # the new filament at input i: waits for its button (wait), loads it, splices it on after a cut
+        inp, sp, sw = self.inp, self.sp, self.swap
+        msg = 'insert the new filament into input %d (it turns orange), then press %d' % (i + 1, i + 1)
+        while True:
+            if wait:
+                a = self._swap_wait('load_wait', msg, ('load',))
+                if a is None:
+                    return self._swap_end()
+                if a == 'use':
+                    return self._swap_use(sw['use'])
+            wait = True
+            err = self._swap_load(i)
+            if err is None:
+                break
+            msg = '%s; press %d to try again' % (err, i + 1)
+        if sw['cut']:
+            old = sw.get('old', i)
+            heat, comp, cool, key = self._splice_values(old, i)
+            self._swap_set('splice', 'input %d: splicing the new filament on (%s)' % (i + 1, key))
+            self.splice_started = self.reactor.monotonic()
+            self.splice_head0 = sp.head
+            try:
+                sp._splice(i, heat, comp, cool)
+            finally:
+                self.splice_started = None
+            self.cur = i
+            self.joint_c.append(sw['c'])
+            self.swap_c.append(sw['c'])
+            self.splices += 1
+            if self.usage is not None:
+                self.usage.add_splice()
+                self.usage.end_of_procedure()
+        elif self.cur is not None:
+            inp._select(self.cur)           # (the input that feeds: the next feed drives it again)
+        self._swap_done(i)
+    def _swap_done(self, i):
+        sw = self.swap
+        for k in (i, sw.get('old')):
+            self.runout_latched.discard(k)
+            self.runout_idle.pop(k, None)
+        self.swap_done = sw['n']
+        logging.info("p3_job: exchange %d: input %d done", sw['n'], i + 1)
+        if 'old' in sw:
+            self._set('swap', 'input %d takes the pieces of input %d from now on%s, the print goes on' % (
+                i + 1, sw['old'] + 1, ' (spliced on)' if sw['cut'] else ''))
+        else:
+            self._set('swap', 'input %d: new filament %s, the print goes on' % (
+                i + 1, 'spliced on' if sw['cut'] else 'in'))
+        self.swap = None
+    def _swap_use(self, j):
+        # the user chose input j in place of the exchanged input: all its pieces still to come (and those the host
+        # sends later) are j's; after a cut j is loaded and spliced on, else nothing moves. The rest of the old
+        # filament stays in its input
+        sw = self.swap
+        i = sw['input']
+        sw['old'], sw['input'] = i, j
+        n = self._subst_input(i, j)
+        logging.info("p3_job: exchange %d: input %d replaces input %d (%d pieces)", sw['n'], j + 1, i + 1, n)
+        if not sw['cut']:
+            if self.cur is not None:
+                self.inp._select(self.cur)
+            return self._swap_done(j)
+        return self._swap_new(j, False)
+    def _subst_input(self, i, j):
+        # pieces of input i not cut yet -> input j (the one at the nozzle too when i feeds: its rest is spliced
+        # over to j); neighbours of the same input merge (that joint goes). Returns the pieces changed
+        for k, v in list(self.subst.items()):
+            if v == i:
+                self.subst[k] = j
+        self.subst[i] = j
+        k0 = self.joints_made
+        first = k0 if self.cur == i else k0 + 1
+        segs = [list(x) for x in self.segments]
+        n = 0
+        for k in range(first, len(segs)):
+            if segs[k][0] == i:
+                segs[k][0] = j
+                n += 1
+        out = segs[:k0]
+        for x in segs[k0:]:
+            if len(out) > k0 and out[-1][0] == x[0]:
+                out[-1][1] += x[1]
+            else:
+                out.append(x)
+        self.segments = out
+        return n
     def _swap_splice_first(self, sw, short, what):
         # the next planned cut is so close that a joint of the exchange before it would make it late (min_segment):
         # the planned splice first (it cuts and parks the input anyway), then the exchange without a cut. A spool that
@@ -1951,7 +2077,7 @@ class P3Job:
             inp.busy = 0
         return None
     cmd_JOB_SWAP_help = ("Filament exchange while printing: JOB_SWAP INPUT=<n> [ACTION=start (default without one) |"
-                         " eject | skip (taken out by hand) | load]")
+                         " eject | skip (taken out by hand) | load | use (INPUT takes the exchanged input's pieces)]")
     def cmd_JOB_SWAP(self, gcmd):
         i = gcmd.get_int('INPUT', minval=1, maxval=self.inp.active) - 1
         sw = self.swap
@@ -1963,6 +2089,16 @@ class P3Job:
                 raise gcmd.error("JOB_SWAP: no print running (job %s)" % (self.state,))
             self._swap_request(i, 'manual')
             gcmd.respond_info("JOB: exchanging input %d" % (i + 1,))
+            return
+        if action == 'use':
+            # INPUT = the input to use in place of the one being exchanged
+            if sw is None or sw['input'] == i:
+                raise gcmd.error("JOB_SWAP: ACTION=use needs an exchange of another input")
+            if sw['stage'] not in SWAP_CHOOSE:
+                raise gcmd.error("JOB_SWAP: the exchange of input %d is busy (%s)" % (sw['input'] + 1, sw['stage']))
+            sw['use'] = i
+            sw['action'] = 'use'
+            gcmd.respond_info("JOB: input %d in place of input %d" % (i + 1, sw['input'] + 1))
             return
         if sw is None or sw['input'] != i:
             raise gcmd.error("JOB_SWAP: input %d is not being exchanged" % (i + 1,))
@@ -1978,6 +2114,8 @@ class P3Job:
         if self.plan_complete:
             raise gcmd.error("JOB_ADD_SEGMENTS: the plan is already complete (LAST=1)")
         new = self._parse_segments(gcmd.get('SEGMENTS'), self.inp.active)
+        for x in new:
+            x[0] = self.subst.get(x[0], x[0])      # an exchange chose another input for this one
         segs = [list(s) for s in self.segments]
         for s in new:
             if segs and segs[-1][0] == s[0]:
@@ -2663,7 +2801,11 @@ class P3Job:
             'feed_stall': self.feed_stall,
             'swap': None if self.swap is None else {
                 'n': self.swap['n'], 'input': self.swap['input'] + 1, 'reason': self.swap['reason'],
-                'cut': self.swap['cut'], 'stage': self.swap['stage'], 'message': self.swap['message']},
+                'cut': self.swap['cut'], 'stage': self.swap['stage'], 'message': self.swap['message'],
+                'old': self.swap['old'] + 1 if 'old' in self.swap else None,
+                'choices': [k + 1 for k in range(self.inp.active) if k != self.swap['input'] and self.inp._detected(k)]
+                if self.swap['stage'] in SWAP_CHOOSE else []},
+            'subst': dict((str(k + 1), v + 1) for k, v in self.subst.items()),
             'swap_done': self.swap_done, 'swap_c': list(self.swap_c)[-20:],
             'loaded': self.loaded, 'segments': len(self.segments), 'plan_complete': self.plan_complete,
             'plan_total': round(self._plan_total(), 1), 'segment': seg_idx + 1 if self.segments else 0,
