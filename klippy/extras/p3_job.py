@@ -221,7 +221,9 @@ class P3Job:
         # False: no automatic exchange); ejecting the rest drives back at most swap_eject_max mm
         self.runout_on = config.getboolean('swap_on_runout', True)
         self.runout_delay = config.getfloat('runout_delay', 1., minval=0.)
+        self.switch_free_at = None              # (input, time) of the feeding input's last free switch reading
         self.swap_eject_max = config.getfloat('swap_eject_max', 800., above=0.)
+        self.swap_eject_clear = config.getfloat('swap_eject_clear', 10., minval=0.)
         self.swap_clearance = config.getfloat('swap_clearance', 8., minval=0.)
         box = config.getintlist('touch_stop_box', (570, 308, 776, 376), count=4)
         self.stop_box = tuple(box)
@@ -1216,11 +1218,22 @@ class P3Job:
         # nothing is fed meanwhile
         return (self.runout_on and self.swap is None and self.cur is not None and self.end_cut is None
                 and not self.end_request and ((self.loaded and self.state in ('running', 'paused'))
-                                              or self._prep_watch()) and not self.inp._detected(self.cur))
+                                              or self._prep_watch()) and self._switch_free())
+    def _switch_free(self):
+        # the feeding input's presence switch counts as free from a free reading on until it has read present again
+        # for runout_delay s without a break: the end of a spool can flicker at the switch, and every feed between
+        # the flickers took the tail further, past the ingoing gear (P3 2026-12-24: 34 s of stop and go, then the
+        # rest could not be driven back)
+        now = self.reactor.monotonic()
+        if not self.inp._detected(self.cur):
+            self.switch_free_at = (self.cur, now)
+            return True
+        f = self.switch_free_at
+        return f is not None and f[0] == self.cur and now - f[1] < self.runout_delay
     def _runout_check(self, eventtime):
         # the feeding input's presence switch free for runout_delay s while printing: its spool ran out
         if (not self.runout_on or self.swap is not None or self.cur is None or self.splice_started is not None
-                or not self._runout_watch() or self.inp._detected(self.cur)):
+                or not self._runout_watch() or not self._switch_free()):
             self.runout_since = None
         elif self.runout_since is None:
             self.runout_since = eventtime
@@ -2224,6 +2237,11 @@ class P3Job:
                 inp._settle()
                 if at is None and not inp._detected(i):
                     fail = "nothing came back to the switch in %.0f mm" % (abs(moved),)
+                else:
+                    # its end clear of the switch lever first (an end at the lever can flicker: the unload would
+                    # take a flicker for the string's tip passing)
+                    inp._move(i, -self.swap_eject_clear, inp.unload_speed)
+                    inp._settle()
             if fail is None:
                 inp._do_unload(i)
                 inp._settle()

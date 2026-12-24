@@ -439,6 +439,9 @@ class P3Inputs:
             if 'No trigger' not in str(e):
                 raise
             self._fail(i, "home_1 not reached within %.0f mm" % (self.max_feed,))
+        if not self._detected(i):
+            # (a homing move cannot stop on the presence switch: an end that passed it is reported here)
+            self._fail(i, "presence switch free on the way to home_1 (ran out)")
         over = self.mstepper.commanded_pos - trig
         if over > 0.5:
             logging.info("p3_inputs: input %d: home_1 search stopped %.2f mm past the trigger", i + 1, over)
@@ -531,7 +534,23 @@ class P3Inputs:
         # called when home_1 is first seen (before the back-off and the slow approach). search_speed: for an input
         # that is not parked (position unknown), the search runs on past home_1
         if self.inputs[i]['homed'] and self.park_length[i] > 0.:
-            self._move(i, self.park_length[i] - self.fast_margin, self.fast_speed)
+            # one homing move on the input's presence switch releasing: the MCU stops the drive right there if
+            # its spool ends on the way (fed on, the tail went past the ingoing gear and could not be driven back
+            # any more, P3 2026-12-24; a host-side stop ran on flow_lead x fast_speed, ~60 mm)
+            if not self._detected(i):
+                self._fail(i, "no filament at its presence switch")
+            try:
+                self._edge_once(self.rod_endstops[i], self.rod_buttons[i], self.park_length[i] - self.fast_margin,
+                                self.fast_speed, False)
+            except self.printer.command_error as e:
+                if 'No trigger' not in str(e):
+                    raise
+                released = False
+            else:
+                released = True
+            if released or not self._detected(i):
+                self._settle()
+                self._fail(i, "presence switch free on the way to home_1 (ran out)")
             if self._home_triggered():
                 self._fail(i, "home_1 triggered before the expected point")
             self._edge(i, self.home_endstop, 'home_1', 3. * self.fast_margin,
